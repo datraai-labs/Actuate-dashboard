@@ -1,0 +1,232 @@
+@import "tailwindcss";
+
+@theme {
+  /* ── Brand Palette (Warm amber/orange accent) ── */
+  --color-brand-50: #fbf6f3;
+  --color-brand-100: #f7ebe4;
+  --color-brand-200: #f0d6c8;
+  --color-brand-300: #e4b59f;
+  --color-brand-400: #d48b6f;
+  --color-brand-500: #c2613e; /* Editorial brick / warm amber */
+  --color-brand-600: #a74b2c;
+  --color-brand-700: #8b3a21;
+  --color-brand-800: #702f1c;
+  --color-brand-900: #5c2919;
+  --color-brand-950: #30130a;
+
+  /* ── Surface (Off-white / Warm light gray matching datraai.com) ── */
+  --color-surface-bg: #f5f5f3;
+  --color-surface-1: #ffffff; /* pure white cards */
+  --color-surface-2: #eeeeec;
+  --color-surface-3: #e5e5e2;
+  --color-surface-border: rgba(0, 0, 0, 0.08);
+
+  /* ── Semantic (Monochrome/Minimal) ── */
+  --color-success: #000000;
+  --color-warning: #666666;
+  --color-danger: #000000;
+  --color-muted: #666666;
+
+  /* ── Typography ── */
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  background-color: var(--color-surface-bg);
+  color: #111111; /* Dark charcoal text */
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+/* ─── Scrollbars ──────────────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.1); border-radius: 0px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.2); }
+
+/* ─── Focus rings ────────────────────────────────────────────────────────── */
+:focus-visible {
+  outline: 1px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
+
+/* ─── EIS score gradient bar (Monochromatic) ─────────────────────────────── */
+.eis-bar {
+  height: 2px;
+  border-radius: 0px;
+  background: linear-gradient(90deg, rgba(0,0,0,0.06), rgba(0,0,0,0.6));
+}
+
+/* ─── Status pill (Monochrome) ────────────────────────────────────────────── */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 2px;
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: transparent;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.status-created   { color: #666666; border-color: rgba(0,0,0,0.06); }
+.status-queued    { color: #666666; border-color: rgba(0,0,0,0.08); }
+.status-running   { color: #000000; border-color: var(--color-brand-500); }
+.status-completed { color: #000000; border-color: rgba(0,0,0,0.3); }
+.status-failed    { color: #666666; border-color: rgba(0,0,0,0.06); text-decoration: line-through; }
+.status-uploading { color: #666666; border-color: rgba(0,0,0,0.06); }
+
+/* ─── Pipeline stage row ─────────────────────────────────────────────────── */
+.stage-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 2px;
+  transition: background 0.15s;
+}
+.stage-row:hover { background: rgba(0, 0, 0, 0.015); }
+
+/* ─── Card (Near invisible, floating) ────────────────────────────────────── */
+.card {
+  background: #ffffff; /* White card box background */
+  border: 1px solid var(--color-surface-border);
+  border-radius: 2px;
+}
+
+/* ─── Glassmorphic nav (Restrained) ──────────────────────────────────────── */
+.glass-nav {
+  background: rgba(245, 245, 243, 0.85);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--color-surface-border);
+}
+
+/* ─── Pulse animation (Muted) ────────────────────────────────────────────── */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 0.8; }
+  50%       { opacity: 0.2; }
+}
+.pulse-dot { animation: pulse-dot 1.8s ease-in-out infinite; }
+
+/* ─── Skeleton loader ─────────────────────────────────────────────────────── */
+@keyframes shimmer {
+  0%   { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.02) 25%,
+    rgba(0, 0, 0, 0.06) 50%,
+    rgba(0, 0, 0, 0.02) 75%
+  );
+  background-size: 800px 100%;
+  animation: shimmer 2s infinite linear;
+  border-radius: 2px;
+}
+
+/* ─── Button variants (Minimal solid black or outline matching datraai.com) ── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 1rem;
+  border-radius: 2px;
+  font-size: 0.7rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  border: 1px solid transparent;
+  white-space: nowrap;
+  background: transparent;
+}
+.btn-primary {
+  border: 1px solid #000000;
+  background: #000000;
+  color: #ffffff;
+}
+.btn-primary:hover {
+  background: transparent;
+  color: #000000;
+}
+.btn-secondary {
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  color: #666666;
+}
+.btn-secondary:hover {
+  border-color: #000000;
+  color: #000000;
+}
+.btn-danger {
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  color: #666666;
+}
+.btn-danger:hover {
+  border-color: #ef4444;
+  color: #ef4444;
+}
+.btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+  background: transparent !important;
+  color: #bbbbbb !important;
+  border-color: rgba(0, 0, 0, 0.04) !important;
+}
+
+/* ─── Input ───────────────────────────────────────────────────────────────── */
+.input {
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  background: #ffffff;
+  border: 1px solid var(--color-surface-border);
+  border-radius: 2px;
+  color: #000000;
+  font-size: 0.8rem;
+  transition: border-color 0.2s;
+  outline: none;
+}
+.input:focus {
+  border-color: rgba(0, 0, 0, 0.3);
+}
+.input::placeholder {
+  color: #999999;
+}
+
+/* ─── Select ──────────────────────────────────────────────────────────────── */
+.select {
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3E%3Cpath stroke='%23333333' stroke-width='1.2' d='M6 8l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.75rem center;
+  background-size: 1rem;
+  padding-right: 2.25rem;
+}
+
+/* ─── Table ───────────────────────────────────────────────────────────────── */
+.table-row {
+  border-bottom: 1px solid var(--color-surface-border);
+  transition: background 0.1s;
+}
+.table-row:hover { background: rgba(0, 0, 0, 0.015); }
+.table-row:last-child { border-bottom: none; }
+
+/* ─── Editorial Serif Treatment ──────────────────────────────────────────── */
+.serif-editorial {
+  font-family: Georgia, Cambria, "Times New Roman", Times, serif;
+  font-style: italic;
+  letter-spacing: normal;
+}

@@ -1,0 +1,30 @@
+# Actuate Pipeline Worker — Docker image
+# Designed for GPU-backed machines (CUDA 12.x + Python 3.10)
+# The worker pulls jobs from RQ (Redis) and invokes the Actuate pipeline.
+
+FROM python:3.10-slim
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ffmpeg \
+    libgl1-mesa-glx \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy API requirements (worker shares the same Python environment)
+COPY apps/api/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy API source (worker code lives here)
+COPY apps/api/ ./
+
+# Optional: Mount the Actuate pipeline repo at /actuate
+# ENV ACTUATE_PATH=/actuate/run_pipeline.py
+
+ENV STORAGE_ROOT=/data/storage
+ENV PYTHONUNBUFFERED=1
+
+CMD ["python", "-m", "worker.queue"]

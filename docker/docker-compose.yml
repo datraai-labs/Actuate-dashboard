@@ -1,0 +1,93 @@
+version: "3.9"
+
+services:
+  # ─── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: actuate
+      POSTGRES_USER: actuate
+      POSTGRES_PASSWORD: actuate_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U actuate"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis (job queue) ───────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ─── FastAPI Backend ─────────────────────────────────────────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://actuate:actuate_secret@postgres:5432/actuate
+      REDIS_URL: redis://redis:6379/0
+      SYNC_WORKER: "false"
+      STORAGE_ROOT: /data/storage
+      CORS_ORIGINS: http://localhost:3000
+    volumes:
+      - storage_data:/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Pipeline Worker ─────────────────────────────────────────────────────────
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    command: python -m worker.queue
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://actuate:actuate_secret@postgres:5432/actuate
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+      # ACTUATE_PATH: /actuate/run_pipeline.py  # Uncomment when pipeline is mounted
+    volumes:
+      - storage_data:/data/storage
+      # - /path/to/actuate:/actuate  # Mount Actuate pipeline repo here
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Next.js Frontend ────────────────────────────────────────────────────────
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://api:8000
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  storage_data:

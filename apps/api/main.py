@@ -1,0 +1,56 @@
+"""
+Actuate API — FastAPI application entrypoint.
+"""
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from database import init_db
+from routers import sessions, episodes, workspaces
+
+STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
+CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialise DB tables and storage directories on startup."""
+    os.makedirs(STORAGE_ROOT, exist_ok=True)
+    os.makedirs(os.path.join(STORAGE_ROOT, "raw"), exist_ok=True)
+    os.makedirs(os.path.join(STORAGE_ROOT, "processed"), exist_ok=True)
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title="Actuate API",
+    description="Job orchestration, session management, and data access layer for the Actuate robotics data pipeline.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# ─── CORS ─────────────────────────────────────────────────────────────────────
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ─── Static file serving (processed videos / outputs) ─────────────────────────
+os.makedirs(STORAGE_ROOT, exist_ok=True)
+app.mount("/storage", StaticFiles(directory=STORAGE_ROOT), name="storage")
+
+# ─── Routers ──────────────────────────────────────────────────────────────────
+app.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
+app.include_router(episodes.router, prefix="/episodes", tags=["Episodes"])
+app.include_router(workspaces.router, prefix="/workspaces", tags=["Workspaces"])
+
+
+@app.get("/health", tags=["Health"])
+async def health():
+    return {"status": "ok", "version": "0.1.0"}

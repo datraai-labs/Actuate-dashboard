@@ -1,0 +1,24 @@
+{
+  "name": "actuate-app",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "turbo run dev --parallel",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "type-check": "turbo run type-check",
+    "api:dev": "cd apps/api && uvicorn main:app --reload --port 8000",
+    "api:worker": "cd apps/api && python -m worker.queue",
+    "web:dev": "cd apps/web && npm run dev"
+  },
+  "devDependencies": {
+    "turbo": "^2.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
