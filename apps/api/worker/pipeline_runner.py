@@ -174,7 +174,12 @@ def run_pipeline_job(session_id: str) -> None:
             max_frames=int(os.getenv("ACTUATE_MAX_FRAMES", "45")),
             retarget=retarget,
             reporter=report,
-            viz=True,
+            # process() makes a billed VLM call before stage 1 when no task is supplied.
+            # Keep it opt-in so a dashboard run never silently bills the Anthropic account.
+            auto_task=os.getenv("ACTUATE_AUTO_TASK", "false").lower() == "true",
+            # viz OFF by default: the Rerun writer segfaults (exit 139) on small GPUs and
+            # takes the API process down with it. Opt in per-session with config {"viz": true}.
+            viz=bool(config.get("viz", False)),
         )
         run_dir = Path(run.canonical_path).resolve().parent
 
