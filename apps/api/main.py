@@ -9,10 +9,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from database import init_db
-from routers import sessions, episodes, workspaces
+from routers import sessions, episodes, workspaces, overview
 
 STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+CORS_ORIGIN_REGEX = os.getenv(
+    "CORS_ORIGIN_REGEX",
+    r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+)
 
 
 @asynccontextmanager
@@ -36,6 +40,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -49,6 +54,7 @@ app.mount("/storage", StaticFiles(directory=STORAGE_ROOT), name="storage")
 app.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
 app.include_router(episodes.router, prefix="/episodes", tags=["Episodes"])
 app.include_router(workspaces.router, prefix="/workspaces", tags=["Workspaces"])
+app.include_router(overview.router, prefix="/overview", tags=["Overview"])
 
 
 @app.get("/health", tags=["Health"])

@@ -1,234 +1,238 @@
+"""Run Actuate Core for a dashboard job.
+
+The dashboard is an orchestration client, not a second processing pipeline.  This
+worker imports the public Actuate SDK and records its reporter callbacks in the
+dashboard database.  No CLI command or frontend-triggered shell process is used.
 """
-Pipeline runner worker function.
+from __future__ import annotations
 
-This is the function enqueued by RQ (or run in a thread for SYNC_WORKER mode).
-
-Integration strategy: Option B (subprocess) + Option A stub:
-  - If ACTUATE_PATH env var is set: shells out to python run_pipeline.py (Option B)
-  - Otherwise: runs the built-in stub pipeline simulator (lets UI work immediately)
-
-When Option A (importable API) is ready, add:
-    from actuate.pipeline import run_stage, PIPELINE_STEPS
-and replace the subprocess call.
-"""
-import os
-import sys
 import json
-import subprocess
+import os
+import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
-ACTUATE_PATH = os.getenv("ACTUATE_PATH", None)  # path to run_pipeline.py
+STORAGE_ROOT = Path(os.getenv("STORAGE_ROOT", "./local_storage"))
+ACTUATE_CORE_ROOT = Path(
+    os.getenv(
+        "ACTUATE_CORE_ROOT",
+        Path(__file__).resolve().parents[4] / "Actuate-Pipeline",
+    )
+).expanduser().resolve()
 
 PIPELINE_STAGES = [
-    "01_ingest", "02_preprocess", "03_depth_estimation",
-    "04_hand_pose", "05_object_detection", "06_phase_segmentation",
-    "07_episode_extraction", "08_task_labeling", "09_quality_certificate",
+    "ingest",
+    "perceive",
+    "canonical",
+    "label_actions",
+    "retarget",
+    "certify",
+    "language",
+    "package",
+    "viz",
 ]
 
 
-def run_pipeline_job(session_id: str):
-    """
-    Main job function — runs in a worker thread or RQ worker process.
-    Updates pipeline_runs rows after each stage, then parses output into episodes.
-    """
-    # Import here to avoid circular imports when run in subprocess context
+def _seconds_between(start: datetime, end: datetime) -> float:
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return (end - start).total_seconds()
+
+
+def _install_actuate_core() -> None:
+    """Make a sibling Actuate checkout importable in local development."""
+    src = ACTUATE_CORE_ROOT / "src"
+    if not src.exists():
+        raise RuntimeError(
+            f"Actuate Core was not found at {ACTUATE_CORE_ROOT}. "
+            "Set ACTUATE_CORE_ROOT to the Actuate-Pipeline checkout."
+        )
+    value = str(src)
+    if value not in sys.path:
+        sys.path.insert(0, value)
+
+
+def _finish_failed_stage(db, session_id: str, message: str) -> None:
+    from models import PipelineRun
+
+    run = (
+        db.query(PipelineRun)
+        .filter(
+            PipelineRun.session_id == session_id,
+            PipelineRun.status == "running",
+        )
+        .order_by(PipelineRun.started_at.desc())
+        .first()
+    )
+    if run:
+        run.status = "failed"
+        run.completed_at = datetime.now(timezone.utc)
+        run.error_message = message
+        if run.started_at:
+            run.duration_seconds = _seconds_between(run.started_at, run.completed_at)
+        db.commit()
+
+
+def _artifact_record(path: Path, storage_root: Path) -> dict:
+    resolved = path.resolve()
+    relative = resolved.relative_to(storage_root.resolve())
+    return {
+        "name": path.name,
+        "path": relative.as_posix(),
+        "size_bytes": path.stat().st_size,
+        "url": f"/storage/{relative.as_posix()}",
+    }
+
+
+def run_pipeline_job(session_id: str) -> None:
+    """Process one uploaded session through the shared Actuate Core SDK."""
     from database import SessionLocal
-    from models import Session as SessionModel, PipelineRun, Episode
+    from models import PipelineRun, Session as SessionModel
 
     db = SessionLocal()
+    session = None
     try:
         session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
         if not session:
-            print(f"[worker] Session {session_id} not found")
-            return
+            raise RuntimeError(f"Session {session_id} was not found")
+        if not session.raw_video_path:
+            raise RuntimeError("This session has no uploaded video")
 
         session.status = "running"
+        db.query(PipelineRun).filter(PipelineRun.session_id == session_id).delete()
+        for stage in PIPELINE_STAGES:
+            db.add(PipelineRun(session_id=session_id, stage=stage, status="pending"))
         db.commit()
 
-        processed_dir = Path(STORAGE_ROOT) / "processed" / session_id
-        processed_dir.mkdir(parents=True, exist_ok=True)
+        runs = {
+            row.stage: row
+            for row in db.query(PipelineRun)
+            .filter(PipelineRun.session_id == session_id)
+            .all()
+        }
+        runs[PIPELINE_STAGES[0]].status = "running"
+        runs[PIPELINE_STAGES[0]].started_at = datetime.now(timezone.utc)
+        db.commit()
 
-        if ACTUATE_PATH:
-            _run_real_pipeline(session_id, session, db, processed_dir)
-        else:
-            _run_stub_pipeline(session_id, session, db, processed_dir)
+        def report(stage: str, event: str, note: str) -> None:
+            run = runs.get(stage)
+            if run is None:
+                return
+            now = datetime.now(timezone.utc)
+            if event == "info":
+                run.log_output = "\n".join(filter(None, [run.log_output, note]))
+            elif event == "flag":
+                if run.status == "pending":
+                    run.status = "running"
+                    run.started_at = now
+                run.log_output = "\n".join(filter(None, [run.log_output, f"Warning: {note}"]))
+            else:
+                if run.started_at is None:
+                    run.started_at = now
+                run.status = "skipped" if event == "skipped" else "completed"
+                run.completed_at = now
+                run.duration_seconds = _seconds_between(run.started_at, now)
+                run.log_output = "\n".join(filter(None, [run.log_output, note]))
+                stage_index = PIPELINE_STAGES.index(stage)
+                if stage_index + 1 < len(PIPELINE_STAGES):
+                    next_run = runs[PIPELINE_STAGES[stage_index + 1]]
+                    if next_run.status == "pending":
+                        next_run.status = "running"
+                        next_run.started_at = now
+            db.commit()
 
-        # Parse output files into episodes table
-        _ingest_episodes(session_id, db, processed_dir)
+        _install_actuate_core()
+        import actuate
+
+        config = session.config_json or {}
+        processed_root = (STORAGE_ROOT / "processed" / session_id).resolve()
+        processed_root.mkdir(parents=True, exist_ok=True)
+        (processed_root / "job_result.json").unlink(missing_ok=True)
+        attempt_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        attempt_root = processed_root / "attempts" / attempt_id
+        source_dir = Path(session.raw_video_path).resolve().parent
+
+        # Use the explicitly configured model first.  The checked-in local demo model
+        # is a convenience for this workspace; other installs skip retargeting honestly
+        # until a trained model is supplied.
+        arm_model_value = os.getenv("ACTUATE_ARM_MODEL")
+        arm_model = Path(arm_model_value).expanduser() if arm_model_value else (
+            ACTUATE_CORE_ROOT / "out" / "local-auth" / "models"
+            / f"{config.get('embodiment') or 'franka_panda'}_root_frame.pt"
+        )
+        retarget = {"arm_model": str(arm_model)} if arm_model.exists() else {}
+
+        run = actuate.process(
+            source=str(source_dir),
+            out=attempt_root,
+            rig=config.get("rig") or "head_mounted",
+            embodiment=config.get("embodiment") or "franka_panda",
+            task=config.get("task"),
+            max_frames=int(os.getenv("ACTUATE_MAX_FRAMES", "45")),
+            retarget=retarget,
+            reporter=report,
+            viz=True,
+        )
+        run_dir = Path(run.canonical_path).resolve().parent
+
+        artifact_errors: list[str] = []
+        requested_outputs = set(config.get("outputs") or [])
+        export_records: list[dict] = []
+        for requested, sdk_format in (
+            ("lerobot_v3", "lerobot_v3"),
+            ("rlds", "rlds"),
+        ):
+            if requested not in requested_outputs:
+                continue
+            try:
+                export_dir = run_dir / "exports" / requested
+                result = run.export(sdk_format, path=export_dir)
+                archive_base = run_dir / "exports" / requested
+                archive_path = Path(
+                    shutil.make_archive(str(archive_base), "zip", root_dir=export_dir)
+                )
+                export_records.append(
+                    {
+                        **_artifact_record(archive_path, STORAGE_ROOT),
+                        "kind": "export",
+                        "format": requested,
+                        "frames": result.n_frames,
+                    }
+                )
+            except Exception as exc:
+                artifact_errors.append(f"{requested}: {type(exc).__name__}: {exc}")
+
+        try:
+            from actuate.viz.preview import render_run_preview
+
+            render_run_preview(run_dir)
+        except Exception as exc:
+            artifact_errors.append(f"preview: {type(exc).__name__}: {exc}")
+
+        job_result = {
+            "run_dir": run_dir.relative_to(processed_root).as_posix(),
+            "summary": run.summary(),
+            "certificate": run.certificate(),
+            "exports": export_records,
+            "artifact_errors": artifact_errors,
+        }
+        (processed_root / "job_result.json").write_text(
+            json.dumps(job_result, indent=2), encoding="utf-8"
+        )
 
         session.status = "completed"
         db.commit()
-        print(f"[worker] Session {session_id} pipeline completed successfully")
-
-    except Exception as e:
-        print(f"[worker] Pipeline failed for session {session_id}: {e}")
-        session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        _finish_failed_stage(db, session_id, message)
+        if session is None:
+            session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
         if session:
             session.status = "failed"
             db.commit()
-        raise
+        print(f"[worker] Pipeline failed for {session_id}: {message}")
     finally:
         db.close()
-
-
-def _run_stub_pipeline(session_id: str, session, db, processed_dir: Path):
-    """Run the built-in stub pipeline simulator."""
-    from worker.stub_pipeline import simulate_stage, generate_stub_outputs
-    from models import PipelineRun
-
-    for stage in PIPELINE_STAGES:
-        # Create a 'running' row
-        run = PipelineRun(
-            session_id=session_id,
-            stage=stage,
-            status="running",
-            started_at=datetime.now(timezone.utc),
-        )
-        db.add(run)
-        db.commit()
-        db.refresh(run)
-
-        try:
-            duration, log = simulate_stage(stage)
-            run.status = "completed"
-            run.completed_at = datetime.now(timezone.utc)
-            run.duration_seconds = duration
-            run.log_output = log
-            db.commit()
-            print(f"[worker] {stage} [OK] {duration:.1f}s")
-        except Exception as e:
-            run.status = "failed"
-            run.error_message = str(e)
-            run.completed_at = datetime.now(timezone.utc)
-            db.commit()
-            raise
-
-    # Generate all output JSON files
-    generate_stub_outputs(session_id, processed_dir, num_episodes=3)
-
-
-def _run_real_pipeline(session_id: str, session, db, processed_dir: Path):
-    """
-    Option B: Shell out to run_pipeline.py.
-    Parses pipeline.log for stage completion lines.
-    """
-    from models import PipelineRun
-
-    raw_video = session.raw_video_path or ""
-    raw_imu = session.raw_imu_path or ""
-    config = session.config_json or {}
-
-    cmd = [
-        sys.executable, ACTUATE_PATH,
-        "--session", session_id,
-        "--video", raw_video,
-        "--output", str(processed_dir),
-        "--imu-source", config.get("imu_source", "internal"),
-        "--depth-mode", config.get("depth_mode", "monocular_estimate"),
-    ]
-
-    # Create 'running' rows for all stages upfront
-    pending_runs = {}
-    for stage in PIPELINE_STAGES:
-        run = PipelineRun(session_id=session_id, stage=stage, status="pending")
-        db.add(run)
-        pending_runs[stage] = run
-    db.commit()
-
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-
-    current_stage = None
-    stage_start = None
-    log_lines: list[str] = []
-
-    for line in process.stdout:
-        line = line.rstrip()
-        log_lines.append(line)
-        print(f"[pipeline] {line}")
-
-        # Parse stage start: "Running stage: 01_ingest"
-        if "Running stage:" in line:
-            stage_name = line.split("Running stage:")[-1].strip()
-            if stage_name in pending_runs:
-                current_stage = stage_name
-                stage_start = datetime.now(timezone.utc)
-                run = pending_runs[stage_name]
-                run.status = "running"
-                run.started_at = stage_start
-                db.commit()
-
-        # Parse stage completion: "01_ingest ✓ 242.3s" or "Completed: 01_ingest"
-        for stage in PIPELINE_STAGES:
-            if stage in line and ("✓" in line or "Completed" in line or "completed" in line):
-                if stage in pending_runs:
-                    run = pending_runs[stage]
-                    now = datetime.now(timezone.utc)
-                    run.status = "completed"
-                    run.completed_at = now
-                    if run.started_at:
-                        run.duration_seconds = (now - run.started_at).total_seconds()
-                    run.log_output = "\n".join(log_lines[-20:])
-                    db.commit()
-
-    process.wait()
-    if process.returncode != 0:
-        raise RuntimeError(f"run_pipeline.py exited with code {process.returncode}")
-
-
-def _ingest_episodes(session_id: str, db, processed_dir: Path):
-    """
-    Parse output JSON files from the processed directory into the episodes table.
-    Looks for: processed/{session_id}/{ep_id}/quality_certificate.json
-               processed/{session_id}/{ep_id}/language_grounding.json
-               processed/{session_id}/{ep_id}/phase_segmentation.json
-    """
-    from models import Episode
-
-    # Remove old episodes for this session before reinserting
-    db.query(Episode).filter(Episode.session_id == session_id).delete()
-    db.commit()
-
-    ep_dirs = sorted(processed_dir.iterdir()) if processed_dir.exists() else []
-
-    for ep_dir in ep_dirs:
-        if not ep_dir.is_dir():
-            continue
-
-        cert_path = ep_dir / "quality_certificate.json"
-        lang_path = ep_dir / "language_grounding.json"
-        phase_path = ep_dir / "phase_segmentation.json"
-
-        if not cert_path.exists():
-            continue
-
-        cert = json.loads(cert_path.read_text())
-        lang = json.loads(lang_path.read_text()) if lang_path.exists() else {}
-        phases = json.loads(phase_path.read_text()).get("phases", []) if phase_path.exists() else []
-
-        episode = Episode(
-            session_id=session_id,
-            episode_id_str=cert.get("episode_id", ep_dir.name),
-            task_label=cert.get("task_label"),
-            task_confidence=cert.get("task_confidence"),
-            eis_score=cert.get("eis_score"),
-            retargeting_eligible=cert.get("retargeting_eligible", "needs_review"),
-            recommended_use=cert.get("recommended_use"),
-            language_instruction=lang.get("language_instruction"),
-            object_class=cert.get("object_class"),
-            needs_human_review=cert.get("needs_human_review", False),
-            task_classification_disagreement=cert.get("task_classification_disagreement", False),
-            confidence_tree_json=cert.get("confidence_tree"),
-            phases_json=phases,
-        )
-        db.add(episode)
-
-    db.commit()
-    print(f"[worker] Ingested {len(ep_dirs)} episode(s) for session {session_id}")

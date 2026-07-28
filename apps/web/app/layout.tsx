@@ -1,17 +1,14 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
 import "./globals.css";
 import { Sidebar } from "@/components/layout/Sidebar";
 
-const inter = Inter({
-  subsets: ["latin"],
-  variable: "--font-inter",
-});
-
 export const metadata: Metadata = {
-  title: "Actuate — Robotics Data Pipeline",
+  title: {
+    default: "Actuate Control Plane",
+    template: "%s · Actuate",
+  },
   description:
-    "Upload sessions, track pipeline runs, and review processed robotics demonstration data.",
+    "Operate multimodal robotics datasets from source through certification and export.",
 };
 
 export default function RootLayout({
@@ -20,10 +17,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={inter.variable}>
-      <body className="flex h-screen overflow-hidden" style={{ background: "var(--color-surface-bg)" }}>
+    <html lang="en">
+      <body className="flex h-screen overflow-hidden">
         <Sidebar />
-        <main className="flex-1 overflow-y-auto">{children}</main>
+        <main className="app-main flex-1 overflow-y-auto">{children}</main>
       </body>
     </html>
   );

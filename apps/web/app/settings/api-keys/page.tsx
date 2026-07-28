@@ -1,26 +1,31 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { getWorkspaceSettings, createAPIKey, deleteAPIKey, WorkspaceSettings, APIKeyCreated } from "@/lib/api";
+import { getWorkspaceSettings, createAPIKey, deleteAPIKey, listWorkspaces, WorkspaceSettings, APIKeyCreated } from "@/lib/api";
 import { Key, Plus, Trash2, Copy, CheckCircle2, Loader2, Eye, EyeOff } from "lucide-react";
-
-const DEFAULT_WS_ID = "default";
 
 export default function APIKeysPage() {
   const [settings, setSettings] = useState<WorkspaceSettings | null>(null);
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [createdKey, setCreatedKey] = useState<APIKeyCreated | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function load() {
+    setError(null);
     try {
-      const data = await getWorkspaceSettings(DEFAULT_WS_ID);
+      const workspaces = await listWorkspaces();
+      const workspace = workspaces[0];
+      if (!workspace) throw new Error("No workspace is available.");
+      setWorkspaceId(workspace.id);
+      const data = await getWorkspaceSettings(workspace.id);
       setSettings(data);
     } catch (e) {
-      console.error(e);
+      setError((e as Error).message);
     } finally {
       setLoading(false);
     }
@@ -33,7 +38,8 @@ export default function APIKeysPage() {
     if (!newKeyName.trim()) return;
     setCreating(true);
     try {
-      const key = await createAPIKey(DEFAULT_WS_ID, newKeyName.trim());
+      if (!workspaceId) throw new Error("Workspace is still loading.");
+      const key = await createAPIKey(workspaceId, newKeyName.trim());
       setCreatedKey(key);
       setNewKeyName("");
       await load();
@@ -44,7 +50,8 @@ export default function APIKeysPage() {
 
   async function handleDelete(keyId: string) {
     if (!confirm("Delete this API key? This action cannot be undone.")) return;
-    await deleteAPIKey(DEFAULT_WS_ID, keyId);
+    if (!workspaceId) return;
+    await deleteAPIKey(workspaceId, keyId);
     await load();
   }
 
@@ -55,13 +62,25 @@ export default function APIKeysPage() {
   }
 
   return (
-    <div className="p-8 max-w-3xl mx-auto space-y-8">
+    <div className="page-shell max-w-4xl space-y-8">
       <div className="flex items-end justify-between border-b pb-6" style={{ borderColor: "var(--color-surface-border)" }}>
-        <div className="flex items-center gap-3">
-          <Key size={18} className="text-gray-900" />
-          <h1 className="text-3xl font-medium tracking-[0.05em] text-gray-900 uppercase">API Keys</h1>
+        <div>
+          <p className="page-kicker">Developer credentials</p>
+          <div className="flex items-center gap-3">
+            <Key size={18} className="text-gray-900" />
+            <h1 className="page-title">API Keys</h1>
+          </div>
+          <p className="mt-4 max-w-xl text-sm leading-6 text-stone-600">
+            Keys are workspace-scoped, shown once at creation, and stored as hashes by the API.
+          </p>
         </div>
       </div>
+
+      {error && (
+        <div className="border border-red-900/20 bg-red-50/30 p-3 font-mono text-xs text-red-800">
+          API unavailable — {error}
+        </div>
+      )}
 
       {/* New key created banner */}
       {createdKey && (
@@ -176,9 +195,9 @@ export default function APIKeysPage() {
         className="px-4 py-3 border text-xs font-mono"
         style={{ borderColor: "rgba(0,0,0,0.08)", color: "#666666" }}
       >
-        <strong className="text-gray-900 uppercase tracking-[0.02em] font-semibold mr-1">Dev tip:</strong> During local development, use API key{" "}
-        <code className="font-mono text-gray-900 font-semibold">dev_actuate_key_000</code>{" "}
-        — no key creation needed, any workspace is accessible.
+        <strong className="text-gray-900 uppercase tracking-[0.02em] font-semibold mr-1">Local development:</strong>
+        the dashboard uses the configured development auth adapter. The fallback is
+        disabled from production builds.
       </div>
     </div>
   );

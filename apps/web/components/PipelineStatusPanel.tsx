@@ -4,15 +4,15 @@ import { PipelineRun } from "@/lib/api";
 import { CheckCircle2, XCircle, Loader2, Clock, Circle } from "lucide-react";
 
 const STAGE_LABELS: Record<string, string> = {
-  "01_ingest": "Ingest",
-  "02_preprocess": "Preprocess",
-  "03_depth_estimation": "Depth Estimation",
-  "04_hand_pose": "Hand Pose",
-  "05_object_detection": "Object Detection",
-  "06_phase_segmentation": "Phase Segmentation",
-  "07_episode_extraction": "Episode Extraction",
-  "08_task_labeling": "Task Labeling",
-  "09_quality_certificate": "Quality Certificate",
+  ingest: "Ingest + IMU sync",
+  perceive: "Hands · depth · objects · SLAM",
+  canonical: "Canonical episode",
+  label_actions: "Action labels",
+  retarget: "Franka retarget",
+  certify: "Quality certificate",
+  language: "Language",
+  package: "Package outputs",
+  viz: "Visual proof",
 };
 
 const ALL_STAGES = Object.keys(STAGE_LABELS);
@@ -140,6 +140,8 @@ function StageIcon({ status }: { status: string }) {
       return <CheckCircle2 size={size} style={{ color: "#000000" }} />;
     case "failed":
       return <XCircle size={size} style={{ color: "#888888" }} />;
+    case "skipped":
+      return <Clock size={size} style={{ color: "#956013" }} />;
     case "running":
       return (
         <div
