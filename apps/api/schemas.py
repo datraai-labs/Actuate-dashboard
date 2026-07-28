@@ -50,6 +50,10 @@ class APIKeyCreated(APIKeyOut):
 class SessionConfig(BaseModel):
     imu_source: str = Field(default="internal", pattern="^(internal|external|none)$")
     depth_mode: str = Field(default="monocular_estimate", pattern="^(stereo|lidar|monocular_estimate)$")
+    task: Optional[str] = None
+    rig: Optional[str] = None
+    embodiment: Optional[str] = None
+    outputs: List[str] = Field(default_factory=list)
     episode_split_threshold: Optional[float] = None
     min_episode_duration: Optional[float] = None
     target_task_label: Optional[str] = None

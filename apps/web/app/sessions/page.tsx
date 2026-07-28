@@ -44,9 +44,10 @@ export default function SessionsPage() {
       {/* Page header */}
       <div className="flex items-end justify-between border-b pb-6" style={{ borderColor: "var(--color-surface-border)" }}>
         <div>
-          <h1 className="text-3xl font-medium tracking-[0.05em] text-gray-900 uppercase">Sessions</h1>
+          <p className="page-kicker">Control plane / jobs</p>
+          <h1 className="page-title">Processing runs</h1>
           <p className="serif-editorial text-sm mt-2 text-gray-600">
-            A catalogue of robotic demonstration sessions.
+            Real run records from the connected orchestration API.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -58,9 +59,9 @@ export default function SessionsPage() {
             <RefreshCw size={11} />
             Refresh
           </button>
-          <Link href="/sessions/new" className="btn btn-primary" id="sessions-new-btn">
+          <Link href="/runs/new" className="btn btn-primary" id="sessions-new-btn">
             <Plus size={11} />
-            New Session
+            New Run
           </Link>
         </div>
       </div>
@@ -113,7 +114,7 @@ export default function SessionsPage() {
         <table className="w-full text-sm">
           <thead>
             <tr style={{ borderBottom: "1px solid var(--color-surface-border)" }}>
-              {["Session", "Status", "Consent", "Config", "Created", ""].map((h) => (
+              {["Run", "Status", "Consent", "Config", "Created", ""].map((h) => (
                 <th
                   key={h}
                   className="text-left px-5 py-3 text-[10px] font-medium uppercase tracking-[0.1em] text-gray-500"
@@ -138,9 +139,9 @@ export default function SessionsPage() {
               <tr>
                 <td colSpan={6} className="px-5 py-16 text-center" style={{ color: "var(--color-muted)" }}>
                   <div className="space-y-3">
-                    <p className="text-sm font-mono uppercase tracking-[0.05em]">No sessions found</p>
-                    <Link href="/sessions/new" className="text-xs uppercase tracking-[0.08em] hover:text-black" style={{ color: "var(--color-brand-500)" }}>
-                      Upload session →
+                    <p className="text-sm font-mono uppercase tracking-[0.05em]">No runs found</p>
+                    <Link href="/runs/new" className="text-xs uppercase tracking-[0.08em] hover:text-black" style={{ color: "var(--color-brand-500)" }}>
+                      Configure run →
                     </Link>
                   </div>
                 </td>
@@ -181,7 +182,7 @@ function SessionRow({ session }: { session: Session }) {
     <tr className="table-row">
       <td className="px-5 py-4">
         <Link
-          href={`/sessions/${session.id}`}
+          href={`/runs/${session.id}`}
           className="font-mono text-xs text-gray-900 font-semibold hover:text-black transition-colors"
         >
           {session.name}
@@ -210,7 +211,7 @@ function SessionRow({ session }: { session: Session }) {
       </td>
       <td className="px-5 py-4 text-right">
         <Link
-          href={`/sessions/${session.id}`}
+          href={`/runs/${session.id}`}
           className="btn btn-secondary text-[10px] py-1 px-3"
           id={`session-view-${session.id}`}
         >

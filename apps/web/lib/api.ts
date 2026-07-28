@@ -4,7 +4,19 @@
  */
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-const DEFAULT_API_KEY = process.env.NEXT_PUBLIC_DEV_API_KEY ?? "dev_actuate_key_000";
+const DEFAULT_API_KEY =
+  process.env.NEXT_PUBLIC_DEV_API_KEY ??
+  (process.env.NODE_ENV === "development" ? "dev_actuate_key_000" : "");
+
+function authHeaders(apiKey?: string): Record<string, string> {
+  const key = apiKey ?? DEFAULT_API_KEY;
+  if (!key) {
+    throw new Error(
+      "Customer authentication is not connected. Configure the server-side auth adapter."
+    );
+  }
+  return { "X-API-Key": key };
+}
 
 async function apiFetch<T>(
   path: string,
@@ -15,7 +27,7 @@ async function apiFetch<T>(
     ...options,
     headers: {
       "Content-Type": "application/json",
-      "X-API-Key": apiKey ?? DEFAULT_API_KEY,
+      ...authHeaders(apiKey),
       ...options.headers,
     },
   });
@@ -50,6 +62,14 @@ export async function getSession(id: string) {
 
 export async function getSessionStatus(id: string) {
   return apiFetch<SessionStatus>(`/sessions/${id}/status`);
+}
+
+export async function getSessionResults(id: string) {
+  return apiFetch<SessionResults>(`/sessions/${id}/results`);
+}
+
+export function getArtifactUrl(path: string) {
+  return new URL(path, API_URL).toString();
 }
 
 export async function triggerPipelineRun(
@@ -91,7 +111,7 @@ export async function updateConsent(
 export async function createSession(formData: FormData) {
   const res = await fetch(`${API_URL}/sessions`, {
     method: "POST",
-    headers: { "X-API-Key": DEFAULT_API_KEY },
+    headers: authHeaders(),
     body: formData, // multipart — do NOT set Content-Type manually
   });
   if (!res.ok) {
@@ -119,6 +139,14 @@ export async function getWorkspaceSettings(workspaceId: string) {
   return apiFetch<WorkspaceSettings>(`/workspaces/${workspaceId}/settings`);
 }
 
+export async function listWorkspaces() {
+  return apiFetch<Workspace[]>("/workspaces");
+}
+
+export async function getOverview() {
+  return apiFetch<Overview>("/overview");
+}
+
 export async function createAPIKey(
   workspaceId: string,
   name: string,
@@ -135,7 +163,7 @@ export async function deleteAPIKey(workspaceId: string, keyId: string) {
     `${API_URL}/workspaces/${workspaceId}/api-keys/${keyId}`,
     {
       method: "DELETE",
-      headers: { "X-API-Key": DEFAULT_API_KEY },
+      headers: authHeaders(),
     }
   );
   if (!res.ok && res.status !== 204) {
@@ -159,6 +187,10 @@ export interface Session {
 export interface SessionConfig {
   imu_source: string;
   depth_mode: string;
+  task?: string;
+  rig?: string;
+  embodiment?: string;
+  outputs?: string[];
   episode_split_threshold?: number;
   min_episode_duration?: number;
   target_task_label?: string;
@@ -182,6 +214,74 @@ export interface PipelineRun {
   duration_seconds: number | null;
   error_message: string | null;
   log_output: string | null;
+}
+
+export interface ResultArtifact {
+  name: string;
+  kind:
+    | "source_video"
+    | "finished_video"
+    | "contact_sheet"
+    | "canonical"
+    | "manifest"
+    | "rerun"
+    | "export";
+  url: string;
+  size_bytes: number;
+  format?: string;
+  frames?: number;
+}
+
+export interface SessionResults {
+  session_id: string;
+  ready: boolean;
+  source_video_url?: string | null;
+  finished_video_url?: string | null;
+  summary?: {
+    status?: string;
+    quality?: number | null;
+    num_frames?: number;
+    duration_seconds?: number | null;
+    rig?: string;
+    embodiment?: string;
+    task?: string | null;
+    stages?: Record<string, string>;
+  };
+  certificate?: {
+    quality?: number | null;
+    speed?: number | null;
+    mistakes?: string[];
+    components?: {
+      sync_integrity?: number | null;
+      calibration_completeness?: number | null;
+      perception_confidence?: number | null;
+      contact_consistency?: number | null;
+      ik_convergence_rate?: number | null;
+    };
+    consent?: string;
+    deliverable?: boolean;
+  };
+  retargeting?: {
+    status: string;
+    note: string | null;
+    eligible: boolean | null;
+    ik_convergence: number | null;
+    joint_limit_violations: number | null;
+    collision_frames: number | null;
+    temporal_discontinuities: number | null;
+    reasons: string[];
+    embodiments: string[];
+  };
+  artifacts: ResultArtifact[];
+  artifact_errors: string[];
+  manifest?: {
+    result?: {
+      sampled_source_frames?: number[];
+      quality?: number | null;
+      robot_actions?: string[];
+    };
+    not_produced?: Record<string, string | null>;
+  };
 }
 
 export interface Episode {
@@ -244,6 +344,31 @@ export interface WorkspaceSettings {
   workspace: { id: string; name: string; slug: string; created_at: string };
   api_keys: APIKey[];
   members: { id: string; email: string }[];
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  slug: string;
+  created_at: string;
+}
+
+export interface Overview {
+  datasets_uploaded: number;
+  processing_runs: number;
+  processing_seconds: number;
+  total_frames: number | null;
+  successful_jobs: number;
+  failed_jobs: number;
+  storage_bytes: number;
+  api_requests: number | null;
+  recent_runs: Array<{
+    id: string;
+    name: string;
+    status: string;
+    created_at: string;
+    config: SessionConfig | null;
+  }>;
 }
 
 export interface APIKey {

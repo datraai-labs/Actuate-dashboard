@@ -2,13 +2,16 @@
 Sessions router.
 Handles upload, listing, status polling, pipeline triggering, and consent.
 """
+import json
 import os
+import threading
 import uuid
+from pathlib import Path
 from typing import Optional
 import aiofiles
-import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status, Query
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import func
 
@@ -24,9 +27,8 @@ from fastapi.security import APIKeyHeader
 
 STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
 PIPELINE_STAGES = [
-    "01_ingest", "02_preprocess", "03_depth_estimation",
-    "04_hand_pose", "05_object_detection", "06_phase_segmentation",
-    "07_episode_extraction", "08_task_labeling", "09_quality_certificate",
+    "ingest", "perceive", "canonical", "label_actions", "retarget",
+    "certify", "language", "package", "viz",
 ]
 
 router = APIRouter()
@@ -47,6 +49,10 @@ async def create_session(
     workspace_id: str = Form(...),
     imu_source: str = Form(default="internal"),
     depth_mode: str = Form(default="monocular_estimate"),
+    task: Optional[str] = Form(default=None),
+    rig: Optional[str] = Form(default=None),
+    embodiment: Optional[str] = Form(default=None),
+    outputs: Optional[str] = Form(default=None),
     video_file: Optional[UploadFile] = File(default=None),
     imu_file: Optional[UploadFile] = File(default=None),
     api_key_value: str | None = Depends(API_KEY_HEADER),
@@ -63,10 +69,13 @@ async def create_session(
     raw_imu_path = None
 
     if video_file:
-        video_path = os.path.join(raw_dir, "raw.mp4")
+        suffix = Path(video_file.filename or "raw.mp4").suffix.lower()
+        if suffix not in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
+            suffix = ".mp4"
+        video_path = os.path.join(raw_dir, f"raw{suffix}")
         async with aiofiles.open(video_path, "wb") as f:
-            content = await video_file.read()
-            await f.write(content)
+            while chunk := await video_file.read(1024 * 1024):
+                await f.write(chunk)
         raw_video_path = video_path
 
     if imu_file:
@@ -74,13 +83,19 @@ async def create_session(
         filename = "imu.json" if ext.lower() == ".json" else "imu.csv"
         imu_path = os.path.join(raw_dir, filename)
         async with aiofiles.open(imu_path, "wb") as f:
-            content = await imu_file.read()
-            await f.write(content)
+            while chunk := await imu_file.read(1024 * 1024):
+                await f.write(chunk)
         raw_imu_path = imu_path
 
     config = {
         "imu_source": imu_source,
         "depth_mode": depth_mode,
+        "task": task,
+        "rig": rig,
+        "embodiment": embodiment,
+        "outputs": [
+            value for value in (outputs or "").split(",") if value
+        ],
     }
 
     session = SessionModel(
@@ -153,7 +168,7 @@ def get_session(
 
 # ─── GET /sessions/:id/status ─────────────────────────────────────────────────
 @router.get("/{session_id}/status", response_model=SessionStatusOut)
-async def get_session_status(
+def get_session_status(
     session_id: str,
     api_key_value: str | None = Depends(API_KEY_HEADER),
     db: DBSession = Depends(get_db),
@@ -161,120 +176,25 @@ async def get_session_status(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     session = _get_session_or_404(db, session_id, workspace.id)
 
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    url = f"{pipeline_service_url}/sessions/{session_id}/status"
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.get(url)
-            if res.status_code == 404:
-                # If pipeline wrapper doesn't know about it, return local status
-                runs = (
-                    db.query(PipelineRun)
-                    .filter(PipelineRun.session_id == session_id)
-                    .order_by(PipelineRun.stage)
-                    .all()
-                )
-                completed = sum(1 for r in runs if r.status == "completed")
-                overall_progress = int((completed / len(PIPELINE_STAGES)) * 100) if PIPELINE_STAGES else 0
-                return SessionStatusOut(
-                    session_id=session_id,
-                    status=session.status,
-                    current_stage=None,
-                    overall_progress=overall_progress,
-                    pipeline_runs=runs,
-                )
-            elif res.status_code >= 400:
-                raise HTTPException(res.status_code, detail=res.text)
-
-            pipeline_data = res.json()
-            pipeline_status = pipeline_data.get("status", "failed")
-            
-            # Sync local session status
-            session.status = pipeline_status
-            db.commit()
-
-            # Sync PipelineRun records in local DB
-            pipeline_runs_list = pipeline_data.get("pipeline_runs", [])
-            for run_data in pipeline_runs_list:
-                stage = run_data["stage"]
-                # Convert string timestamps to datetime if present
-                from datetime import datetime, timezone
-                started_at = None
-                if run_data.get("started_at"):
-                    started_at = datetime.fromisoformat(run_data["started_at"].replace("Z", "+00:00"))
-                completed_at = None
-                if run_data.get("completed_at"):
-                    completed_at = datetime.fromisoformat(run_data["completed_at"].replace("Z", "+00:00"))
-
-                # Check if exists in DB
-                local_run = (
-                    db.query(PipelineRun)
-                    .filter(PipelineRun.session_id == session_id, PipelineRun.stage == stage)
-                    .first()
-                )
-                if local_run:
-                    local_run.status = run_data["status"]
-                    local_run.started_at = started_at
-                    local_run.completed_at = completed_at
-                    local_run.duration_seconds = run_data.get("duration_seconds")
-                    local_run.error_message = run_data.get("error_message")
-                    local_run.log_output = run_data.get("log_output")
-                else:
-                    local_run = PipelineRun(
-                        session_id=session_id,
-                        stage=stage,
-                        status=run_data["status"],
-                        started_at=started_at,
-                        completed_at=completed_at,
-                        duration_seconds=run_data.get("duration_seconds"),
-                        error_message=run_data.get("error_message"),
-                        log_output=run_data.get("log_output"),
-                    )
-                    db.add(local_run)
-            db.commit()
-
-            # If the run just completed, ingest episodes automatically
-            if pipeline_status == "completed":
-                # Check if episodes are already ingested
-                ep_count = db.query(Episode).filter(Episode.session_id == session_id).count()
-                if ep_count == 0:
-                    await _sync_episodes_from_results(session_id, db)
-
-            # Retrieve updated local run list to return conforming to schema
-            runs = (
-                db.query(PipelineRun)
-                .filter(PipelineRun.session_id == session_id)
-                .order_by(PipelineRun.stage)
-                .all()
-            )
-            completed_stages = sum(1 for r in runs if r.status in ("completed", "skipped"))
-            overall_progress = int((completed_stages / len(PIPELINE_STAGES)) * 100) if PIPELINE_STAGES else 0
-
-            return SessionStatusOut(
-                session_id=session_id,
-                status=session.status,
-                current_stage=pipeline_data.get("current_stage"),
-                overall_progress=overall_progress,
-                pipeline_runs=runs,
-            )
-    except httpx.RequestError as e:
-        # Fall back to local database if proxy service is down
-        runs = (
-            db.query(PipelineRun)
-            .filter(PipelineRun.session_id == session_id)
-            .order_by(PipelineRun.stage)
-            .all()
-        )
-        completed = sum(1 for r in runs if r.status == "completed")
-        overall_progress = int((completed / len(PIPELINE_STAGES)) * 100) if PIPELINE_STAGES else 0
-        return SessionStatusOut(
-            session_id=session_id,
-            status=session.status,
-            current_stage=None,
-            overall_progress=overall_progress,
-            pipeline_runs=runs,
-        )
+    rows = (
+        db.query(PipelineRun)
+        .filter(PipelineRun.session_id == session_id)
+        .all()
+    )
+    by_stage = {row.stage: row for row in rows}
+    runs = [by_stage[name] for name in PIPELINE_STAGES if name in by_stage]
+    finished = sum(1 for row in runs if row.status in ("completed", "skipped"))
+    overall_progress = int((finished / len(PIPELINE_STAGES)) * 100)
+    current = next((row.stage for row in runs if row.status == "running"), None)
+    if current is None and session.status == "running":
+        current = next((row.stage for row in runs if row.status == "pending"), None)
+    return SessionStatusOut(
+        session_id=session_id,
+        status=session.status,
+        current_stage=current,
+        overall_progress=100 if session.status == "completed" else overall_progress,
+        pipeline_runs=runs,
+    )
 
 
 # ─── POST /sessions/:id/run ───────────────────────────────────────────────────
@@ -305,39 +225,34 @@ async def trigger_pipeline_run(
     db.query(Episode).filter(Episode.session_id == session_id).delete()
     db.commit()
 
-    # Call the real pipeline wrapper service
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    url = f"{pipeline_service_url}/sessions/{session_id}/run"
+    session.status = "queued"
+    db.commit()
 
-    # Resolve absolute path to raw storage for the staged_path parameter
-    staged_path = os.path.abspath(os.path.join(STORAGE_ROOT, "raw", session_id))
+    worker_mode = os.getenv("ACTUATE_WORKER_MODE", "thread").lower()
+    if worker_mode == "rq":
+        try:
+            from worker.queue import enqueue_pipeline_job
 
-    payload = {
-        "imu_source": session.config_json.get("imu_source", "head_mounted") if session.config_json else "head_mounted",
-        "depth_mode": session.config_json.get("depth_mode", "stereo") if session.config_json else "stereo",
-        "staged_path": staged_path,
-        "resume": True,
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            # Sync consent status to the pipeline service first
-            await client.patch(
-                f"{pipeline_service_url}/sessions/{session_id}/consent",
-                json={"status": "granted"}
-            )
-            # Now trigger the run
-            res = await client.post(url, json=payload)
-            if res.status_code >= 400:
-                raise HTTPException(res.status_code, detail=res.text)
-            
-            # Update local session status
-            session.status = "queued"
+            enqueue_pipeline_job(session_id)
+        except Exception as exc:
+            session.status = "failed"
             db.commit()
-            
-            return {"message": "Pipeline run initiated via proxy", "session_id": session_id}
-    except httpx.RequestError as e:
-        raise HTTPException(status_code=502, detail=f"Failed to connect to pipeline wrapper service: {e}")
+            raise HTTPException(503, detail=f"Could not enqueue Actuate job: {exc}") from exc
+    else:
+        from worker.pipeline_runner import run_pipeline_job
+
+        threading.Thread(
+            target=run_pipeline_job,
+            args=(session_id,),
+            name=f"actuate-{session_id[:8]}",
+            daemon=True,
+        ).start()
+
+    return {
+        "message": "Actuate Core job queued",
+        "session_id": session_id,
+        "worker_mode": worker_mode,
+    }
 
 
 # ─── GET /sessions/:id/episodes ───────────────────────────────────────────────
@@ -367,7 +282,7 @@ def list_episodes(
 
 # ─── PATCH /sessions/:id/consent ─────────────────────────────────────────────
 @router.patch("/{session_id}/consent", response_model=SessionOut)
-async def update_consent(
+def update_consent(
     session_id: str,
     body: ConsentUpdate,
     api_key_value: str | None = Depends(API_KEY_HEADER),
@@ -381,24 +296,12 @@ async def update_consent(
     db.commit()
     db.refresh(session)
     
-    # Forward to pipeline wrapper service PATCH endpoint
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    url = f"{pipeline_service_url}/sessions/{session_id}/consent"
-    
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.patch(url, json={"status": body.consent_status})
-            if res.status_code >= 400:
-                print(f"Warning: pipeline consent update returned {res.status_code}: {res.text}")
-    except httpx.RequestError as e:
-        print(f"Warning: failed to forward consent status to pipeline wrapper: {e}")
-        
     return session
 
 
 # ─── GET /sessions/:id/results ───────────────────────────────────────────────
 @router.get("/{session_id}/results")
-async def get_session_results(
+def get_session_results(
     session_id: str,
     api_key_value: str | None = Depends(API_KEY_HEADER),
     db: DBSession = Depends(get_db),
@@ -406,17 +309,7 @@ async def get_session_results(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     _get_session_or_404(db, session_id, workspace.id)
 
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    url = f"{pipeline_service_url}/sessions/{session_id}/results"
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            res = await client.get(url)
-            if res.status_code >= 400:
-                raise HTTPException(res.status_code, detail=res.text)
-            return res.json()
-    except httpx.RequestError as e:
-        raise HTTPException(status_code=502, detail=f"Failed to connect to pipeline results service: {e}")
+    return _local_result_payload(session_id)
 
 
 # ─── GET /sessions/:id/video ─────────────────────────────────────────────────
@@ -429,14 +322,18 @@ def get_session_video(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     _get_session_or_404(db, session_id, workspace.id)
     
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    from fastapi.responses import RedirectResponse
-    return RedirectResponse(url=f"{pipeline_service_url}/sessions/{session_id}/video")
+    result = _local_result_payload(session_id, include_internal=True)
+    preview = result.get("finished_video_path")
+    raw = _get_session_or_404(db, session_id, workspace.id).raw_video_path
+    selected = Path(preview) if preview else (Path(raw) if raw else None)
+    if selected is None or not selected.exists():
+        raise HTTPException(404, detail="No source or finished video is available")
+    return FileResponse(selected)
 
 
 # ─── GET /sessions/:id/overlays ──────────────────────────────────────────────
 @router.get("/{session_id}/overlays")
-async def get_session_overlays(
+def get_session_overlays(
     session_id: str,
     api_key_value: str | None = Depends(API_KEY_HEADER),
     db: DBSession = Depends(get_db),
@@ -444,20 +341,134 @@ async def get_session_overlays(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     _get_session_or_404(db, session_id, workspace.id)
 
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    url = f"{pipeline_service_url}/sessions/{session_id}/overlays"
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            res = await client.get(url)
-            if res.status_code >= 400:
-                raise HTTPException(res.status_code, detail=res.text)
-            return res.json()
-    except httpx.RequestError as e:
-        raise HTTPException(status_code=502, detail=f"Failed to connect to pipeline overlays service: {e}")
+    return {"handPose": [], "objectTracks": [], "depthFrames": []}
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def _public_artifact(path: Path, kind: str, **metadata) -> dict:
+    storage = Path(STORAGE_ROOT).resolve()
+    resolved = path.resolve()
+    try:
+        relative = resolved.relative_to(storage)
+    except ValueError as exc:
+        raise HTTPException(500, detail="Result artifact escaped storage root") from exc
+    return {
+        "name": path.name,
+        "kind": kind,
+        "url": f"/storage/{relative.as_posix()}",
+        "size_bytes": path.stat().st_size,
+        **metadata,
+    }
+
+
+def _local_result_payload(session_id: str, *, include_internal: bool = False) -> dict:
+    processed_root = (Path(STORAGE_ROOT) / "processed" / session_id).resolve()
+    raw_root = (Path(STORAGE_ROOT) / "raw" / session_id).resolve()
+    source_video = next(
+        (
+            path
+            for path in sorted(raw_root.glob("raw.*"))
+            if path.suffix.lower() in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+        ),
+        None,
+    )
+    source_artifact = (
+        _public_artifact(source_video, "source_video") if source_video else None
+    )
+    pointer_path = processed_root / "job_result.json"
+    if not pointer_path.exists():
+        return {
+            "session_id": session_id,
+            "ready": False,
+            "artifacts": [],
+            "artifact_errors": [],
+            "source_video_url": (
+                f"{source_artifact['url']}?v={source_artifact['size_bytes']}"
+                if source_artifact else None
+            ),
+        }
+
+    job = _read_json(pointer_path, {})
+    relative_run = Path(job.get("run_dir", ""))
+    run_dir = (processed_root / relative_run).resolve()
+    try:
+        run_dir.relative_to(processed_root)
+    except ValueError as exc:
+        raise HTTPException(500, detail="Invalid result directory") from exc
+
+    manifest = _read_json(run_dir / "run_manifest.json", {})
+    checkpoint = _read_json(run_dir / "checkpoint.json", {})
+    canonical = _read_json(run_dir / "canonical.json", {})
+
+    artifacts: list[dict] = []
+    for filename, kind in (
+        ("preview.mp4", "finished_video"),
+        ("contact-sheet.png", "contact_sheet"),
+        ("canonical.json", "canonical"),
+        ("run_manifest.json", "manifest"),
+        ("pipeline.rrd", "rerun"),
+    ):
+        path = run_dir / filename
+        if path.is_file():
+            artifacts.append(_public_artifact(path, kind))
+
+    for record in job.get("exports", []):
+        export_path = Path(STORAGE_ROOT).resolve() / record.get("path", "")
+        if export_path.is_file():
+            artifacts.append(
+                _public_artifact(
+                    export_path,
+                    "export",
+                    format=record.get("format"),
+                    frames=record.get("frames"),
+                )
+            )
+
+    preview = next(
+        (artifact for artifact in artifacts if artifact["kind"] == "finished_video"),
+        None,
+    )
+    sim = checkpoint.get("_sim") or {}
+    retarget = checkpoint.get("retarget") or {}
+    payload = {
+        "session_id": session_id,
+        "ready": bool(canonical),
+        "summary": job.get("summary") or {},
+        "certificate": job.get("certificate") or {},
+        "retargeting": {
+            "status": retarget.get("status", "not_run"),
+            "note": retarget.get("note"),
+            "eligible": sim.get("eligible"),
+            "ik_convergence": sim.get("ik"),
+            "joint_limit_violations": sim.get("joint_limit_violations"),
+            "collision_frames": sim.get("collision_frames"),
+            "temporal_discontinuities": sim.get("temporal_discontinuities"),
+            "reasons": sim.get("reasons") or [],
+            "embodiments": sorted((canonical.get("action_robot") or {}).keys()),
+        },
+        "manifest": manifest,
+        "artifacts": artifacts,
+        "artifact_errors": job.get("artifact_errors") or [],
+        "source_video_url": (
+            f"{source_artifact['url']}?v={source_artifact['size_bytes']}"
+            if source_artifact else None
+        ),
+        "finished_video_url": (
+            f"{preview['url']}?v={preview['size_bytes']}" if preview else None
+        ),
+    }
+    if include_internal and preview:
+        payload["finished_video_path"] = str(run_dir / "preview.mp4")
+    return payload
+
+
 def _get_session_or_404(db: DBSession, session_id: str, workspace_id: str) -> SessionModel:
     session = db.query(SessionModel).filter(
         SessionModel.id == session_id,
@@ -466,92 +477,3 @@ def _get_session_or_404(db: DBSession, session_id: str, workspace_id: str) -> Se
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     return session
-
-
-async def _sync_episodes_from_results(session_id: str, db: DBSession):
-    """
-    Fetches completed session results from the pipeline wrapper service results endpoint
-    and ingests them into the local Episode database table.
-    """
-    pipeline_service_url = os.getenv("PIPELINE_SERVICE_URL", "http://localhost:8001")
-    url = f"{pipeline_service_url}/sessions/{session_id}/results"
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            res = await client.get(url)
-            if res.status_code != 200:
-                print(f"[sync_episodes] Results endpoint returned {res.status_code}")
-                return
-            
-            results = res.json()
-            
-            # Extract parsed JSON structures
-            quality_cert = results.get("quality_certificate") or {}
-            lang_ground = results.get("language_grounding") or {}
-            task_lbl = results.get("task_label") or {}
-            episodes_list = results.get("episodes") or []
-            phases_data = results.get("phases") or {}
-
-            # Parse retargeting_eligible
-            retargeting_val = quality_cert.get("retargeting_eligible")
-            if retargeting_val is True:
-                retargeting_eligible = "eligible"
-            elif retargeting_val is False:
-                retargeting_eligible = "ineligible"
-            else:
-                retargeting_eligible = "needs_review"
-
-            # Parse quality certificate episodes mapping by ID
-            cert_eps = {e["episode_id"]: e for e in quality_cert.get("episodes", [])}
-            # Parse language instructions mapping by ID
-            lang_eps = {e["episode_id"]: e for e in lang_ground.get("episodes", [])}
-            # Parse task labels mapping by ID
-            task_eps = {e["episode_id"]: e for e in task_lbl.get("episodes", [])}
-            # Parse phase segments
-            phases_list = phases_data.get("segments", [])
-
-            # Clear old episodes
-            db.query(Episode).filter(Episode.session_id == session_id).delete()
-            db.commit()
-
-            for ep in episodes_list:
-                episode_id = ep["episode_id"]
-                start_frame = ep.get("start_frame", 0)
-                end_frame = ep.get("end_frame", 0)
-
-                # Filter phases list for segments overlapping this episode's frame range
-                ep_phases = [
-                    segment for segment in phases_list
-                    if segment.get("start_frame", 0) <= end_frame and segment.get("end_frame", 0) >= start_frame
-                ]
-
-                # Extract component entries
-                ep_cert = cert_eps.get(episode_id, {})
-                ep_lang = lang_eps.get(episode_id, {})
-                ep_task = task_eps.get(episode_id, {})
-
-                # Join recommended uses
-                rec_use_list = ep_cert.get("recommended_use", [])
-                rec_use_str = ", ".join(rec_use_list) if rec_use_list else None
-
-                episode = Episode(
-                    session_id=session_id,
-                    episode_id_str=episode_id,
-                    task_label=ep_task.get("task_label"),
-                    task_confidence=ep_task.get("task_confidence"),
-                    eis_score=ep_cert.get("EIS"),
-                    retargeting_eligible=retargeting_eligible,
-                    recommended_use=rec_use_str,
-                    language_instruction=ep_lang.get("language_instruction"),
-                    object_class=ep_task.get("object_class"),
-                    needs_human_review=ep_task.get("needs_human_review", False),
-                    task_classification_disagreement=ep_task.get("task_classification_disagreement", False),
-                    confidence_tree_json=ep_task.get("confidence_tree"),
-                    phases_json=ep_phases,
-                )
-                db.add(episode)
-            
-            db.commit()
-            print(f"[sync_episodes] Ingested {len(episodes_list)} episodes for session {session_id}")
-    except Exception as e:
-        print(f"[sync_episodes] Error syncing episodes: {e}")
