@@ -3,7 +3,10 @@
  * Typed wrappers around all backend endpoints.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+// Default to a same-origin path that next.config.ts rewrites to the API. Keeping the
+// browser on one origin is what makes this work behind an HTTPS proxy. Set
+// NEXT_PUBLIC_API_URL only when the API is directly reachable from the browser.
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "/api";
 const DEFAULT_API_KEY =
   process.env.NEXT_PUBLIC_DEV_API_KEY ??
   (process.env.NODE_ENV === "development" ? "dev_actuate_key_000" : "");
@@ -69,6 +72,10 @@ export async function getSessionResults(id: string) {
 }
 
 export function getArtifactUrl(path: string) {
+  // API_URL may be a same-origin path ("/api"), which `new URL` rejects as a base.
+  // Storage paths are already root-relative, so they resolve against the page origin
+  // and reach the API through the /storage rewrite.
+  if (!/^https?:\/\//.test(API_URL)) return path;
   return new URL(path, API_URL).toString();
 }
 
