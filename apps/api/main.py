@@ -4,12 +4,17 @@ Actuate API — FastAPI application entrypoint.
 import os
 from contextlib import asynccontextmanager
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from database import init_db
-from routers import sessions, episodes, workspaces, overview
+# `.env` must load before the local imports below: database.py reads DATABASE_URL and
+# worker/pipeline_runner.py reads ACTUATE_CORE_ROOT at module import time.
+load_dotenv()
+
+from database import init_db  # noqa: E402
+from routers import sessions, episodes, workspaces, overview  # noqa: E402
 
 STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")

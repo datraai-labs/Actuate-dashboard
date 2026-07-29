@@ -33,6 +33,9 @@ ENV/
 *.db
 *.sqlite
 *.sqlite3
+# SQLite WAL/shared-memory sidecars — these hold live table contents
+*.db-shm
+*.db-wal
 
 # Logs
 *.log
