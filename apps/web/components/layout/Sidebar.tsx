@@ -8,6 +8,7 @@ import {
   BarChart3,
   BookOpen,
   Boxes,
+  Crosshair,
   FileOutput,
   Gauge,
   KeyRound,
@@ -19,6 +20,7 @@ const workspaceItems = [
   { href: "/overview", label: "Overview", icon: Gauge },
   { href: "/datasets", label: "Datasets", icon: Database },
   { href: "/runs", label: "Processing Runs", icon: Activity },
+  { href: "/runs/jarvis-l4-demo", label: "Frame Inspector", icon: Crosshair },
   { href: "/runs/new", label: "New Run", icon: Play },
 ];
 
@@ -58,9 +60,9 @@ export function Sidebar() {
 
   return (
     <>
-      <header className="fixed inset-x-0 top-0 z-40 flex h-[57px] items-center justify-between border-b border-stone-300 bg-[#f3f2ee]/95 px-4 lg:hidden">
+      <header className="fixed inset-x-0 top-0 z-40 flex h-[57px] items-center justify-between border-b border-stone-300 bg-[#edf1f1]/95 px-4 lg:hidden">
         <Link href="/overview" className="flex items-baseline gap-2 text-black">
-          <span className="text-lg font-semibold tracking-[-0.08em]">datra<i className="font-serif font-normal">AI</i></span>
+          <span className="text-lg font-semibold tracking-[-0.08em]">datra<span className="font-mono text-[0.78em] font-normal">AI</span></span>
           <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-brand-600">Actuate</span>
         </Link>
         <nav className="flex items-center gap-1">
@@ -70,11 +72,11 @@ export function Sidebar() {
         </nav>
       </header>
 
-      <aside className="hidden w-[252px] flex-shrink-0 flex-col border-r border-stone-300 bg-[#efeee9] lg:flex">
+      <aside className="hidden w-[252px] flex-shrink-0 flex-col border-r border-stone-300 bg-[#e5ebea] lg:flex">
         <div className="border-b border-stone-300 px-5 py-6">
           <Link href="/overview" className="flex items-baseline gap-2 text-black">
             <span className="text-[23px] font-semibold tracking-[-0.08em]">
-              datra<i className="font-serif font-normal">AI</i>
+              datra<span className="font-mono text-[0.72em] font-normal">AI</span>
             </span>
             <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-brand-600">
               Actuate

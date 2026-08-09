@@ -3,19 +3,18 @@
  * Typed wrappers around all backend endpoints.
  */
 
-// Default to a same-origin path that next.config.ts rewrites to the API. Keeping the
-// browser on one origin is what makes this work behind an HTTPS proxy. Set
-// NEXT_PUBLIC_API_URL only when the API is directly reachable from the browser.
+// Default to the same-origin rewrite in next.config.ts so proxied HTTPS deployments do not
+// point at the browser's localhost or trigger mixed-content failures.
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "/api";
 const DEFAULT_API_KEY =
-  process.env.NEXT_PUBLIC_DEV_API_KEY ??
-  (process.env.NODE_ENV === "development" ? "dev_actuate_key_000" : "");
+  process.env.NEXT_PUBLIC_API_KEY ?? process.env.NEXT_PUBLIC_DEV_API_KEY ?? "";
 
 function authHeaders(apiKey?: string): Record<string, string> {
   const key = apiKey ?? DEFAULT_API_KEY;
   if (!key) {
     throw new Error(
-      "Customer authentication is not connected. Configure the server-side auth adapter."
+      "No browser API key is configured. Set NEXT_PUBLIC_API_KEY for this local client " +
+        "or connect the customer sign-in adapter."
     );
   }
   return { "X-API-Key": key };
@@ -72,9 +71,6 @@ export async function getSessionResults(id: string) {
 }
 
 export function getArtifactUrl(path: string) {
-  // API_URL may be a same-origin path ("/api"), which `new URL` rejects as a base.
-  // Storage paths are already root-relative, so they resolve against the page origin
-  // and reach the API through the /storage rewrite.
   if (!/^https?:\/\//.test(API_URL)) return path;
   return new URL(path, API_URL).toString();
 }
@@ -107,12 +103,19 @@ export async function listEpisodes(
 
 export async function updateConsent(
   id: string,
-  consent_status: "pending" | "granted" | "revoked"
+  consent_status: "pending" | "granted" | "revoked",
+  subject_labels: string[] = []
 ) {
   return apiFetch<Session>(`/sessions/${id}/consent`, {
     method: "PATCH",
-    body: JSON.stringify({ consent_status }),
+    body: JSON.stringify({ consent_status, subject_labels }),
   });
+}
+
+export async function listConsentSubjects(id: string) {
+  return apiFetch<Array<{ subject_label: string; status: string; updated_at: string }>>(
+    `/sessions/${id}/consent-subjects`
+  );
 }
 
 export async function createSession(formData: FormData) {
@@ -126,6 +129,101 @@ export async function createSession(formData: FormData) {
     throw new Error(err.detail ?? err.error ?? `HTTP ${res.status}`);
   }
   return res.json() as Promise<Session>;
+}
+
+export async function uploadSessionResumable(
+  file: File,
+  workspaceId: string,
+  name: string,
+  config: SessionConfig
+) {
+  const resumeKey = `actuate-upload:${workspaceId}:${file.name}:${file.size}:${file.lastModified}`;
+  let uploadId = typeof window !== "undefined" ? window.localStorage.getItem(resumeKey) : null;
+  let chunkSize = 8 * 1024 * 1024;
+  let received = new Set<number>();
+
+  if (uploadId) {
+    try {
+      const state = await apiFetch<{
+        chunk_size?: number;
+        received_parts: number[];
+      }>(`/sources/uploads/${uploadId}`);
+      chunkSize = state.chunk_size ?? chunkSize;
+      received = new Set(state.received_parts);
+    } catch {
+      uploadId = null;
+      window.localStorage.removeItem(resumeKey);
+    }
+  }
+  if (!uploadId) {
+    const started = await apiFetch<{
+      upload_id: string;
+      chunk_size: number;
+      total_parts: number;
+    }>("/sources/uploads", {
+      method: "POST",
+      body: JSON.stringify({
+        workspace_id: workspaceId,
+        name,
+        filename: file.name,
+        size_bytes: file.size,
+        config,
+      }),
+    });
+    uploadId = started.upload_id;
+    chunkSize = started.chunk_size;
+    window.localStorage.setItem(resumeKey, uploadId);
+  }
+
+  const totalParts = Math.ceil(file.size / chunkSize);
+  for (let part = 0; part < totalParts; part += 1) {
+    if (received.has(part)) continue;
+    const form = new FormData();
+    form.append("chunk", file.slice(part * chunkSize, Math.min(file.size, (part + 1) * chunkSize)));
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      response = await fetch(`${API_URL}/sources/uploads/${uploadId}/parts/${part}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: form,
+      });
+      if (response.ok) break;
+    }
+    if (!response?.ok) throw new Error(`Upload failed at part ${part + 1} of ${totalParts}`);
+  }
+  const session = await apiFetch<Session>(`/sources/uploads/${uploadId}/complete`, {
+    method: "POST",
+  });
+  window.localStorage.removeItem(resumeKey);
+  return session;
+}
+
+export async function searchHuggingFace(query: string) {
+  return apiFetch<{ datasets: HFDataset[] }>("/sources/huggingface/search", {
+    method: "POST",
+    body: JSON.stringify({ query, limit: 20 }),
+  });
+}
+
+export async function listHuggingFaceFiles(repoId: string) {
+  const [owner, repo] = repoId.split("/");
+  return apiFetch<{ repo_id: string; detected_format: string; files: string[] }>(
+    `/sources/huggingface/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/files`
+  );
+}
+
+export async function listS3Objects(request: S3BrowseRequest) {
+  return apiFetch<{ objects: S3Object[]; next_token?: string | null }>("/sources/s3/list", {
+    method: "POST",
+    body: JSON.stringify(request),
+  });
+}
+
+export async function importRemoteSources(request: SourceImportRequest) {
+  return apiFetch<Session[]>("/sources/import", {
+    method: "POST",
+    body: JSON.stringify(request),
+  });
 }
 
 // ─── Episodes ─────────────────────────────────────────────────────────────────
@@ -150,8 +248,22 @@ export async function listWorkspaces() {
   return apiFetch<Workspace[]>("/workspaces");
 }
 
+export async function updateWorkspaceMode(
+  workspaceId: string,
+  mode: "lab" | "company" | "individual"
+) {
+  return apiFetch<Workspace>(`/workspaces/${workspaceId}/mode`, {
+    method: "PATCH",
+    body: JSON.stringify({ mode }),
+  });
+}
+
 export async function getOverview() {
   return apiFetch<Overview>("/overview");
+}
+
+export async function getCapabilities() {
+  return apiFetch<ProductCapabilities>("/capabilities");
 }
 
 export async function createAPIKey(
@@ -186,21 +298,59 @@ export interface Session {
   status: string;
   consent_status: string;
   created_at: string;
+  source: string;
+  source_uri: string | null;
   raw_video_path: string | null;
   raw_imu_path: string | null;
   config_json: SessionConfig | null;
+  heartbeat_at: string | null;
+  last_error: string | null;
+  attempt_count: number;
 }
 
 export interface SessionConfig {
-  imu_source: string;
-  depth_mode: string;
   task?: string;
   rig?: string;
   embodiment?: string;
   outputs?: string[];
-  episode_split_threshold?: number;
-  min_episode_duration?: number;
-  target_task_label?: string;
+  redact_pii?: boolean;
+  max_frames?: number | null;
+  detected_source_format?: string;
+}
+
+export interface HFDataset {
+  id: string;
+  downloads?: number | null;
+  private?: boolean | null;
+  updated_at?: string | null;
+}
+
+export interface S3Role {
+  role_arn: string;
+  external_id?: string | null;
+  region: string;
+}
+
+export interface S3BrowseRequest {
+  bucket: string;
+  prefix: string;
+  role: S3Role;
+  continuation_token?: string | null;
+}
+
+export interface S3Object {
+  key: string;
+  size_bytes: number;
+  updated_at?: string;
+}
+
+export interface SourceImportRequest {
+  workspace_id: string;
+  source_type: "huggingface" | "s3";
+  items: Array<{ name: string; uri: string }>;
+  config: SessionConfig;
+  hf_token?: string | null;
+  s3_role?: S3Role | null;
 }
 
 export interface SessionStatus {
@@ -231,6 +381,9 @@ export interface ResultArtifact {
     | "contact_sheet"
     | "canonical"
     | "manifest"
+    | "checkpoint"
+    | "review_route"
+    | "pipeline_artifact"
     | "rerun"
     | "export";
   url: string;
@@ -248,6 +401,9 @@ export interface SessionResults {
     status?: string;
     quality?: number | null;
     num_frames?: number;
+    source_frames?: number | null;
+    coverage?: number | null;
+    sampled?: boolean;
     duration_seconds?: number | null;
     rig?: string;
     embodiment?: string;
@@ -267,6 +423,18 @@ export interface SessionResults {
     };
     consent?: string;
     deliverable?: boolean;
+  };
+  episode_evidence?: {
+    task?: string | null;
+    task_paraphrases: string[];
+    subtasks: Array<{ instruction: string; start_frame: number; end_frame: number; confidence?: number | null }>;
+    action_intervals: Array<{ action_label: string; actor: string; start_frame: number; end_frame: number; start_time: number; end_time: number; confidence: number }>;
+    mistakes: string[];
+    tier?: string | null;
+    consent?: string | null;
+    pii_status?: string | null;
+    deliverable: boolean;
+    derivation_notes: Record<string, string>;
   };
   retargeting?: {
     status: string;
@@ -289,6 +457,26 @@ export interface SessionResults {
     };
     not_produced?: Record<string, string | null>;
   };
+}
+
+export interface ProductCapabilities {
+  rigs: Array<{
+    id: string;
+    description: string;
+    cameras: string[];
+    measured_channels: string[];
+    depth_model: string;
+    enabled: boolean;
+    status: string;
+  }>;
+  embodiments: Array<{
+    id: string;
+    description: string;
+    kinematic_model: boolean;
+    real_data_validated: boolean;
+    enabled: boolean;
+  }>;
+  exports: Array<{ id: string; enabled: boolean; status: string }>;
 }
 
 export interface Episode {
@@ -337,7 +525,8 @@ export interface HandPoseFrame {
 export interface ObjectTrack {
   id: string;
   className: string;
-  confidence: number;
+  score: number | null;
+  calibrated: boolean;
   frames: Array<{ timestamp: number; bbox: [number, number, number, number] }>;
 }
 
@@ -348,7 +537,7 @@ export interface EpisodeOverlays {
 }
 
 export interface WorkspaceSettings {
-  workspace: { id: string; name: string; slug: string; created_at: string };
+  workspace: Workspace;
   api_keys: APIKey[];
   members: { id: string; email: string }[];
 }
@@ -357,6 +546,7 @@ export interface Workspace {
   id: string;
   name: string;
   slug: string;
+  mode: "lab" | "company" | "individual";
   created_at: string;
 }
 

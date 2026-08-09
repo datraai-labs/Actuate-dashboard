@@ -1,28 +1,30 @@
 @import "tailwindcss";
 
 @theme {
-  --color-brand-50: #fbf6f3;
-  --color-brand-100: #f7ebe4;
-  --color-brand-200: #f0d6c8;
-  --color-brand-300: #e4b59f;
-  --color-brand-400: #d48b6f;
-  --color-brand-500: #c2613e;
-  --color-brand-600: #a74b2c;
-  --color-brand-700: #8b3a21;
-  --color-brand-800: #702f1c;
-  --color-brand-900: #5c2919;
-  --color-brand-950: #30130a;
+  /* Optical-bench palette: cool instrument housing, cyan evidence signal, safety ink. */
+  --color-brand-50: #ecf9f8;
+  --color-brand-100: #d1f0ee;
+  --color-brand-200: #a8e2df;
+  --color-brand-300: #73ccc8;
+  --color-brand-400: #35aaa6;
+  --color-brand-500: #087f7b;
+  --color-brand-600: #076b68;
+  --color-brand-700: #095653;
+  --color-brand-800: #0b4543;
+  --color-brand-900: #0c3937;
+  --color-brand-950: #031f1e;
 
-  --color-surface-bg: #f3f2ee;
-  --color-surface-1: #fafaf7;
-  --color-surface-2: #ebeae5;
-  --color-surface-3: #dcdbd4;
-  --color-surface-border: #d4d2cb;
-  --color-success: #1f5d43;
-  --color-warning: #956013;
-  --color-danger: #9b352e;
-  --color-muted: #6c6a64;
-  --font-sans: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --color-surface-bg: #edf1f1;
+  --color-surface-1: #f8faf9;
+  --color-surface-2: #e3e9e8;
+  --color-surface-3: #d5dedc;
+  --color-surface-border: #c7d1cf;
+  --color-success: #146b4a;
+  --color-warning: #96570a;
+  --color-danger: #a13e37;
+  --color-muted: #60706d;
+  --font-sans: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  --font-display: "DIN Alternate", Bahnschrift, "Arial Narrow", sans-serif;
   --font-mono: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
 }
 
@@ -40,7 +42,7 @@ body {
   margin: 0;
   min-height: 100vh;
   background:
-    linear-gradient(90deg, rgba(23, 23, 21, 0.028) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(8, 127, 123, 0.035) 1px, transparent 1px),
     var(--color-surface-bg);
   background-size: 72px 100%;
 }
@@ -224,9 +226,9 @@ body {
 
 /* ─── Editorial Serif Treatment ──────────────────────────────────────────── */
 .serif-editorial {
-  font-family: Georgia, Cambria, "Times New Roman", Times, serif;
-  font-style: italic;
-  letter-spacing: normal;
+  font-family: var(--font-sans);
+  font-style: normal;
+  letter-spacing: -0.01em;
 }
 
 .page-shell {
@@ -246,10 +248,12 @@ body {
 .page-title {
   margin-top: 8px;
   color: #171715;
+  font-family: var(--font-display);
   font-size: clamp(30px, 4vw, 54px);
-  font-weight: 500;
-  letter-spacing: -0.045em;
-  line-height: 0.96;
+  font-stretch: condensed;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 0.98;
 }
 
 .technical-label {
@@ -339,6 +343,8 @@ body {
   padding: 12px 16px;
   background: #151716;
 }
+
+/* ─── Real run frame inspector ───────────────────────────────────────────── */
 
 @keyframes sensor-scan {
   from { transform: translateY(0); }

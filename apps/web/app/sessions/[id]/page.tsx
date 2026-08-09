@@ -18,15 +18,23 @@ import {
 import {
   getArtifactUrl,
   getSession,
+  getEpisodeOverlays,
+  listEpisodes,
   getSessionResults,
   getSessionStatus,
   triggerPipelineRun,
   ResultArtifact,
+  Episode,
+  EpisodeOverlays,
   Session,
   SessionResults,
   SessionStatus,
 } from "@/lib/api";
 import { PipelineStatusPanel } from "@/components/PipelineStatusPanel";
+import { ConsentToggle } from "@/components/ConsentToggle";
+import { EpisodeCertificateCard } from "@/components/EpisodeCertificateCard";
+import { PhaseTimeline } from "@/components/PhaseTimeline";
+import { VideoPlayer } from "@/components/VideoPlayer";
 
 const POLL_INTERVAL_MS = 2500;
 
@@ -44,19 +52,28 @@ export default function SessionDetailPage() {
   const [session, setSession] = useState<Session | null>(null);
   const [status, setStatus] = useState<SessionStatus | null>(null);
   const [results, setResults] = useState<SessionResults | null>(null);
+  const [episode, setEpisode] = useState<Episode | null>(null);
+  const [overlays, setOverlays] = useState<EpisodeOverlays | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [seekTo, setSeekTo] = useState<number | undefined>();
   const [triggering, setTriggering] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pollRef = useRef<NodeJS.Timeout | null>(null);
 
   const refresh = useCallback(async () => {
-    const [nextSession, nextStatus, nextResults] = await Promise.all([
+    const [nextSession, nextStatus, nextResults, nextEpisodes, nextOverlays] = await Promise.all([
       getSession(id),
       getSessionStatus(id),
       getSessionResults(id),
+      listEpisodes(id),
+      getEpisodeOverlays(id),
     ]);
     setSession(nextSession);
     setStatus(nextStatus);
     setResults(nextResults);
+    setEpisode(nextEpisodes.items[0] ?? null);
+    setOverlays(nextOverlays);
     return nextStatus;
   }, [id]);
 
@@ -97,6 +114,7 @@ export default function SessionDetailPage() {
 
   const running = status?.status === "running" || status?.status === "queued";
   const complete = status?.status === "completed" && results?.ready;
+  const artifactsReady = Boolean(results?.ready);
   const sourceUrl = results?.source_video_url
     ? getArtifactUrl(results.source_video_url)
     : null;
@@ -106,6 +124,25 @@ export default function SessionDetailPage() {
   const config = session?.config_json;
   const retarget = results?.retargeting;
   const certificate = results?.certificate;
+  const processedFrames = results?.summary?.num_frames;
+  const sourceFrames = results?.summary?.source_frames;
+  const coverageText =
+    processedFrames != null && sourceFrames != null
+      ? `${processedFrames} / ${sourceFrames}`
+      : String(processedFrames ?? "—");
+  const headline = running
+    ? "Processing is underway."
+    : status?.status === "failed" && artifactsReady
+    ? "Processing stopped; completed artifacts were preserved."
+    : status?.status === "failed"
+    ? "Processing stopped before canonical output."
+    : complete && results?.summary?.sampled
+    ? `Sampled processing finished for ${processedFrames} of ${sourceFrames} frames.`
+    : complete
+    ? "Full-source processing finished."
+    : session?.consent_status !== "granted"
+    ? "Review consent before processing."
+    : "Ready to start processing."
 
   return (
     <div className="min-h-full">
@@ -144,12 +181,12 @@ export default function SessionDetailPage() {
           <div>
             <p className="page-kicker">Footage processing workbench</p>
             <h1 className="page-title max-w-4xl">
-              {complete ? "Your robot-ready output is finished." : "Footage in. Motion data out."}
+              {headline}
             </h1>
           </div>
           <div className="max-w-sm border-l-2 border-brand-500 pl-4 text-xs leading-5 text-stone-600">
-            Actuate reads the video, reconstructs hands, depth and objects, then maps
-            the observed wrist motion into Franka joint targets and packages the data.
+            Actuate reports measured, inferred, skipped, and blocked outputs separately.
+            Robot targets are included only after a trained estimator and physics gate pass.
           </div>
         </section>
 
@@ -184,8 +221,8 @@ export default function SessionDetailPage() {
                 />
               </div>
               <div className="output-readout">
-                <Readout label="Frames" value={String(results?.summary?.num_frames ?? "—")} />
-                <Readout label="Quality" value={certificate?.quality == null ? "—" : `${certificate.quality} / 5`} />
+                <Readout label="Frame coverage" value={coverageText} />
+                <Readout label="Quality (provisional)" value={certificate?.quality == null ? "—" : `${certificate.quality} / 5`} />
                 <Readout label="Franka IK" value={percent(retarget?.ik_convergence)} />
                 <Readout
                   label="Retarget"
@@ -202,20 +239,40 @@ export default function SessionDetailPage() {
               </div>
             </section>
 
-            {complete && (
+            {finishedUrl && (
+              <section className="border border-stone-300 bg-[#fafaf7]/80 p-4">
+                <div className="mb-4 flex items-end justify-between">
+                  <div><p className="technical-label">Evidence inspector</p><p className="mt-1 text-xs text-stone-600">Object boxes are raw detector output, never relabeled as calibrated confidence.</p></div>
+                </div>
+                <VideoPlayer
+                  videoSrc={finishedUrl}
+                  overlays={overlays}
+                  showHandPose
+                  showBoundingBoxes
+                  onTimeUpdate={setCurrentTime}
+                  onDurationChange={setDuration}
+                  seekTo={seekTo}
+                />
+                {episode?.phases_json && episode.phases_json.length > 0 && (
+                  <div className="mt-4"><PhaseTimeline phases={episode.phases_json} currentTime={currentTime} duration={duration} onSeek={(time) => { setSeekTo(time); setCurrentTime(time); }} /></div>
+                )}
+              </section>
+            )}
+
+            {artifactsReady && (
               <section className="grid gap-6 lg:grid-cols-[1fr_1fr]">
                 <div className="border border-stone-300 bg-[#fafaf7]/80">
                   <div className="flex items-center justify-between border-b border-stone-300 px-4 py-3">
                     <div>
                       <p className="technical-label">Finished files</p>
                       <p className="mt-1 text-xs text-stone-600">
-                        Preview, robot data and machine-readable records.
+                        Every artifact preserved so far, including partial runs.
                       </p>
                     </div>
                     <ArrowDownToLine size={15} className="text-stone-500" />
                   </div>
                   <div className="divide-y divide-stone-300">
-                    {results.artifacts.map((artifact) => (
+                    {(results?.artifacts ?? []).map((artifact) => (
                       <ArtifactRow key={`${artifact.kind}-${artifact.name}`} artifact={artifact} />
                     ))}
                   </div>
@@ -227,7 +284,7 @@ export default function SessionDetailPage() {
                     <p className="technical-label">Franka motion verdict</p>
                   </div>
                   <p className="mt-5 text-xl font-medium tracking-[-0.03em] text-stone-950">
-                    {retarget?.eligible
+                    {retarget?.eligible === true
                       ? "Kinematically executable"
                       : retarget?.status === "skipped"
                       ? "No robot trajectory produced"
@@ -253,6 +310,21 @@ export default function SessionDetailPage() {
               </section>
             )}
 
+            {episode && <EpisodeCertificateCard episode={episode} />}
+
+            {results?.episode_evidence && (
+              <section className="border border-stone-300 bg-[#fafaf7]/80 p-5">
+                <div className="flex items-center justify-between"><p className="technical-label">Canonical evidence</p><span className={`font-mono text-[9px] uppercase ${results.episode_evidence.deliverable ? "text-emerald-800" : "text-amber-800"}`}>{results.episode_evidence.deliverable ? "Deliverable" : "Blocked"}</span></div>
+                <div className="mt-4 grid gap-4 md:grid-cols-2">
+                  <EvidenceList label="Task paraphrases" values={results.episode_evidence.task_paraphrases} />
+                  <EvidenceList label="Certificate mistakes" values={results.episode_evidence.mistakes} />
+                  <EvidenceList label="Subtasks / subgoals" values={results.episode_evidence.subtasks.map((item) => `${item.instruction} · frames ${item.start_frame}-${item.end_frame}`)} />
+                  <EvidenceList label="Action ontology intervals" values={results.episode_evidence.action_intervals.map((item) => `${item.action_label} · ${item.actor} · ${item.start_time.toFixed(1)}-${item.end_time.toFixed(1)}s`)} />
+                </div>
+                <dl className="mt-5 grid gap-px bg-stone-300 sm:grid-cols-3"><RecipeRow label="Tier" value={results.episode_evidence.tier?.replaceAll("_", " ") || "Not assigned"} /><RecipeRow label="Consent" value={results.episode_evidence.consent || "Not reported"} /><RecipeRow label="PII" value={results.episode_evidence.pii_status || "Not reported"} /></dl>
+              </section>
+            )}
+
             {(results?.artifact_errors.length ?? 0) > 0 && (
               <section className="border border-amber-800/30 bg-amber-50/40 p-4">
                 <p className="technical-label text-amber-900">Output warnings</p>
@@ -265,14 +337,14 @@ export default function SessionDetailPage() {
             )}
 
             <section className="border-t border-stone-300 pt-6">
-              <p className="technical-label">In simple words</p>
+              <p className="technical-label">What the pipeline attempts</p>
               <div className="mt-4 grid gap-px bg-stone-300 sm:grid-cols-3">
                 {[
                   ["01", "See", "Find hands, objects, depth and camera motion in the footage."],
-                  ["02", "Translate", "Turn the human wrist path into Franka Panda joint motion."],
-                  ["03", "Package", "Give you a visual proof plus Canonical, LeRobot or RLDS files."],
+                  ["02", "Validate", "Check provenance, confidence, privacy and robot eligibility before claiming readiness."],
+                  ["03", "Package", "Always preserve Canonical; create requested exports only when their gates pass."],
                 ].map(([number, title, body]) => (
-                  <div key={number} className="bg-[#f3f2ee] p-4">
+                  <div key={number} className="bg-[#edf1f1] p-4">
                     <p className="font-mono text-[9px] text-brand-700">{number}</p>
                     <p className="mt-7 text-sm font-medium">{title}</p>
                     <p className="mt-2 text-xs leading-5 text-stone-600">{body}</p>
@@ -283,6 +355,16 @@ export default function SessionDetailPage() {
           </div>
 
           <aside className="space-y-6 xl:sticky xl:top-24 xl:self-start">
+            {session && (
+              <ConsentToggle
+                sessionId={session.id}
+                initialStatus={session.consent_status}
+                onUpdate={(consentStatus) =>
+                  setSession((current) => current ? { ...current, consent_status: consentStatus } : current)
+                }
+              />
+            )}
+
             <PipelineStatusPanel
               sessionStatus={status?.status ?? "created"}
               overallProgress={status?.overall_progress ?? 0}
@@ -299,6 +381,8 @@ export default function SessionDetailPage() {
                 <RecipeRow label="Rig" value={(config?.rig || "head_mounted").replaceAll("_", " ")} />
                 <RecipeRow label="Robot" value={(config?.embodiment || "franka_panda").replaceAll("_", " ")} />
                 <RecipeRow label="Outputs" value={config?.outputs?.join(", ") || "Canonical"} />
+                <RecipeRow label="PII" value={config?.redact_pii === false ? "Redaction off" : "Redaction on"} />
+                <RecipeRow label="Coverage" value={config?.max_frames ? `${config.max_frames} frame sample` : "Full source"} />
               </dl>
             </section>
 
@@ -306,10 +390,10 @@ export default function SessionDetailPage() {
               <section className="border border-stone-300 bg-[#fafaf7]/80 p-4">
                 <p className="technical-label">Quality signals</p>
                 <div className="mt-4 space-y-3">
-                  <Signal label="Synchronization" value={certificate.components?.sync_integrity} />
-                  <Signal label="Calibration" value={certificate.components?.calibration_completeness} />
-                  <Signal label="Perception" value={certificate.components?.perception_confidence} />
-                  <Signal label="IK convergence" value={certificate.components?.ik_convergence_rate} />
+                  <Signal label="Synchronization" hint="Cross-stream timestamp integrity; N/A means not measured." value={certificate.components?.sync_integrity} />
+                  <Signal label="Calibration" hint="Completeness of measured camera/rig calibration." value={certificate.components?.calibration_completeness} />
+                  <Signal label="Perception" hint="Only calibrated model confidence contributes; raw scores are excluded." value={certificate.components?.perception_confidence} />
+                  <Signal label="IK convergence" hint="Fraction of robot targets solved by IK; only relevant when retargeting ran." value={certificate.components?.ik_convergence_rate} />
                 </div>
               </section>
             )}
@@ -407,12 +491,12 @@ function RecipeRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-function Signal({ label, value }: { label: string; value?: number | null }) {
+function Signal({ label, value, hint }: { label: string; value?: number | null; hint: string }) {
   const width = value == null ? 0 : Math.round(value * 100);
   return (
     <div>
       <div className="flex justify-between font-mono text-[9px] uppercase tracking-[0.06em] text-stone-500">
-        <span>{label}</span>
+        <span title={hint}>{label} ⓘ</span>
         <span>{value == null ? "N/A" : `${width}%`}</span>
       </div>
       <div className="mt-1.5 h-1 bg-stone-200">
@@ -420,4 +504,8 @@ function Signal({ label, value }: { label: string; value?: number | null }) {
       </div>
     </div>
   );
+}
+
+function EvidenceList({ label, values }: { label: string; values: string[] }) {
+  return <div className="border-t border-stone-300 pt-3"><p className="font-mono text-[9px] uppercase tracking-[0.08em] text-stone-500">{label}</p>{values.length ? <ul className="mt-2 space-y-1 text-xs leading-5 text-stone-700">{values.map((value, index) => <li key={`${value}-${index}`}>{value}</li>)}</ul> : <p className="mt-2 text-xs text-stone-500">Not reported</p>}</div>;
 }

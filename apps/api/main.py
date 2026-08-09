@@ -9,12 +9,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-# `.env` must load before the local imports below: database.py reads DATABASE_URL and
-# worker/pipeline_runner.py reads ACTUATE_CORE_ROOT at module import time.
+# Configuration is consumed by database.py and pipeline_runner.py at import time.
 load_dotenv()
 
 from database import init_db  # noqa: E402
-from routers import sessions, episodes, workspaces, overview  # noqa: E402
+from routers import episodes, overview, sessions, sources, workspaces  # noqa: E402
 
 STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
@@ -60,8 +59,17 @@ app.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
 app.include_router(episodes.router, prefix="/episodes", tags=["Episodes"])
 app.include_router(workspaces.router, prefix="/workspaces", tags=["Workspaces"])
 app.include_router(overview.router, prefix="/overview", tags=["Overview"])
+app.include_router(sources.router, prefix="/sources", tags=["Sources"])
 
 
 @app.get("/health", tags=["Health"])
 async def health():
     return {"status": "ok", "version": "0.1.0"}
+
+
+@app.get("/capabilities", tags=["Health"])
+def capabilities():
+    """The pipeline registries plus honest product-readiness status."""
+    from worker.pipeline_runner import get_product_capabilities
+
+    return get_product_capabilities()

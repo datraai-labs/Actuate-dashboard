@@ -29,6 +29,7 @@ class Workspace(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    mode: Mapped[str] = mapped_column(String(20), nullable=False, default="individual")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     users: Mapped[list["User"]] = relationship("User", back_populates="workspace")
@@ -82,13 +83,31 @@ class Session(Base):
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    source: Mapped[str] = mapped_column(String(50), nullable=False, default="local_upload")
+    source_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_video_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     raw_imu_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     config_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     workspace: Mapped["Workspace"] = relationship("Workspace", back_populates="sessions")
     episodes: Mapped[list["Episode"]] = relationship("Episode", back_populates="session", cascade="all, delete-orphan")
     pipeline_runs: Mapped[list["PipelineRun"]] = relationship("PipelineRun", back_populates="session", cascade="all, delete-orphan")
+
+
+class ConsentEvent(Base):
+    """Append-only per-subject consent history; session status is a derived summary."""
+    __tablename__ = "consent_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("sessions.id"), nullable=False, index=True
+    )
+    subject_label: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 # ─── Episode ──────────────────────────────────────────────────────────────────

@@ -14,8 +14,8 @@ export default function SettingsPage() {
         <p className="page-kicker">Account / environment</p>
         <h1 className="page-title">Settings</h1>
         <p className="mt-4 max-w-xl text-sm leading-6 text-stone-600">
-          This local build uses the development workspace adapter. Customer SSO is
-          not represented as complete.
+          Actuate Core is connected through the crash-isolated local worker. Customer SSO
+          remains intentionally unclaimed; API-key authentication is the active adapter.
         </p>
       </header>
       <div className="grid border-l border-t border-stone-300 md:grid-cols-3">
@@ -30,9 +30,9 @@ export default function SettingsPage() {
           </Link>
         ))}
       </div>
-      <div className="border border-stone-300 bg-[#efeee9] p-4 font-mono text-[10px] leading-5 text-stone-600">
-        ENVIRONMENT · LOCAL &nbsp; / &nbsp; AUTH · DEV API KEY ADAPTER &nbsp; / &nbsp;
-        PROCESSOR · NOT CONNECTED TO ACTUATE CORE
+      <div className="border border-stone-300 bg-[#e5ebea] p-4 font-mono text-[10px] leading-5 text-stone-600">
+        ENVIRONMENT · LOCAL &nbsp; / &nbsp; AUTH · EXPLICIT API KEY &nbsp; / &nbsp;
+        PROCESSOR · ACTUATE CORE CONNECTED
       </div>
     </div>
   );

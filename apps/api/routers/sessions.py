@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 import aiofiles
@@ -16,14 +17,16 @@ from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import func
 
 from database import get_db
-from models import Session as SessionModel, PipelineRun, Episode
+from models import Session as SessionModel, PipelineRun, Episode, ConsentEvent
 from schemas import (
     SessionOut, SessionCreate, SessionConfig, ConsentUpdate,
+    ConsentSubjectOut,
     PipelineRunTrigger, SessionStatusOut, PipelineRunOut,
     PaginatedSessions, PaginatedEpisodes, EpisodeOut,
 )
 from auth import get_current_workspace, API_KEY_HEADER
 from fastapi.security import APIKeyHeader
+from capability_validation import validate_session_config
 
 STORAGE_ROOT = os.getenv("STORAGE_ROOT", "./local_storage")
 PIPELINE_STAGES = [
@@ -47,18 +50,22 @@ def _get_db_and_workspace(
 async def create_session(
     name: str = Form(...),
     workspace_id: str = Form(...),
-    imu_source: str = Form(default="internal"),
-    depth_mode: str = Form(default="monocular_estimate"),
     task: Optional[str] = Form(default=None),
     rig: Optional[str] = Form(default=None),
     embodiment: Optional[str] = Form(default=None),
     outputs: Optional[str] = Form(default=None),
+    redact_pii: bool = Form(default=True),
+    max_frames: Optional[int] = Form(default=None),
     video_file: Optional[UploadFile] = File(default=None),
     imu_file: Optional[UploadFile] = File(default=None),
     api_key_value: str | None = Depends(API_KEY_HEADER),
     db: DBSession = Depends(get_db),
 ):
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
+    if workspace_id != workspace.id:
+        raise HTTPException(status_code=403, detail="Workspace does not match the API key")
+    if max_frames is not None and max_frames < 2:
+        raise HTTPException(status_code=422, detail="max_frames must be at least 2")
     session_id = str(uuid.uuid4())
 
     # Save uploaded files
@@ -88,15 +95,19 @@ async def create_session(
         raw_imu_path = imu_path
 
     config = {
-        "imu_source": imu_source,
-        "depth_mode": depth_mode,
         "task": task,
         "rig": rig,
         "embodiment": embodiment,
         "outputs": [
             value for value in (outputs or "").split(",") if value
         ],
+        "redact_pii": redact_pii,
+        "max_frames": max_frames,
     }
+    try:
+        validate_session_config(config)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
     session = SessionModel(
         id=session_id,
@@ -104,6 +115,8 @@ async def create_session(
         name=name,
         status="created",
         consent_status="pending",
+        source="local_upload",
+        source_uri=raw_video_path,
         raw_video_path=raw_video_path,
         raw_imu_path=raw_imu_path,
         config_json=config,
@@ -163,6 +176,8 @@ def get_session(
 ):
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     session = _get_session_or_404(db, session_id, workspace.id)
+
+    _recover_stale_session(db, session)
     return session
 
 
@@ -175,6 +190,7 @@ def get_session_status(
 ):
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     session = _get_session_or_404(db, session_id, workspace.id)
+    _recover_stale_session(db, session)
 
     rows = (
         db.query(PipelineRun)
@@ -208,11 +224,21 @@ async def trigger_pipeline_run(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     session = _get_session_or_404(db, session_id, workspace.id)
 
-    # 1. Enforce local consent status check
-    if session.consent_status != "granted":
+    # Enforce the append-only, per-subject record rather than trusting the denormalized pill.
+    subject_decisions = _latest_subject_decisions(db, session_id)
+    consent_cleared = bool(subject_decisions) and all(
+        decision.status == "granted" for decision in subject_decisions
+    )
+    if session.consent_status != "granted" or not consent_cleared:
+        if not consent_cleared and session.consent_status == "granted":
+            session.consent_status = "pending"
+            db.commit()
         raise HTTPException(
             status_code=400,
-            detail=f"Pipeline run rejected: consent status is '{session.consent_status}' (must be 'granted')"
+            detail=(
+                "Pipeline run rejected: every recorded subject needs an explicit, current "
+                "grant in the consent event log"
+            ),
         )
 
     # Update config if provided in request
@@ -281,6 +307,37 @@ def list_episodes(
 
 
 # ─── PATCH /sessions/:id/consent ─────────────────────────────────────────────
+def _latest_subject_decisions(db: DBSession, session_id: str) -> list[ConsentEvent]:
+    events = (
+        db.query(ConsentEvent)
+        .filter(ConsentEvent.session_id == session_id)
+        .order_by(ConsentEvent.created_at.asc(), ConsentEvent.id.asc())
+        .all()
+    )
+    latest: dict[str, ConsentEvent] = {}
+    for event in events:
+        latest[event.subject_label] = event
+    return list(latest.values())
+
+
+@router.get("/{session_id}/consent-subjects", response_model=list[ConsentSubjectOut])
+def list_consent_subjects(
+    session_id: str,
+    api_key_value: str | None = Depends(API_KEY_HEADER),
+    db: DBSession = Depends(get_db),
+):
+    workspace = get_current_workspace(api_key_value=api_key_value, db=db)
+    _get_session_or_404(db, session_id, workspace.id)
+    return [
+        ConsentSubjectOut(
+            subject_label=event.subject_label,
+            status=event.status,
+            updated_at=event.created_at,
+        )
+        for event in _latest_subject_decisions(db, session_id)
+    ]
+
+
 @router.patch("/{session_id}/consent", response_model=SessionOut)
 def update_consent(
     session_id: str,
@@ -291,8 +348,26 @@ def update_consent(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     session = _get_session_or_404(db, session_id, workspace.id)
     
-    # Update local database
-    session.consent_status = body.consent_status
+    labels = [label.strip()[:255] for label in body.subject_labels if label.strip()]
+    if body.consent_status == "granted" and not labels:
+        raise HTTPException(422, "At least one pseudonymous subject label is required")
+    if body.consent_status == "revoked" and not labels:
+        labels = [event.subject_label for event in _latest_subject_decisions(db, session_id)]
+        labels = labels or ["all_recorded_subjects"]
+    for label in dict.fromkeys(labels):
+        db.add(ConsentEvent(
+            session_id=session_id,
+            subject_label=label,
+            status=body.consent_status,
+        ))
+    db.flush()
+    latest = _latest_subject_decisions(db, session_id)
+    statuses = {event.status for event in latest}
+    session.consent_status = (
+        "revoked" if "revoked" in statuses
+        else "granted" if latest and statuses == {"granted"}
+        else "pending"
+    )
     db.commit()
     db.refresh(session)
     
@@ -341,10 +416,68 @@ def get_session_overlays(
     workspace = get_current_workspace(api_key_value=api_key_value, db=db)
     _get_session_or_404(db, session_id, workspace.id)
 
-    return {"handPose": [], "objectTracks": [], "depthFrames": []}
+    processed_root = (Path(STORAGE_ROOT) / "processed" / session_id).resolve()
+    job = _read_json(processed_root / "job_result.json", {})
+    run_dir = (
+        (processed_root / job["run_dir"]).resolve()
+        if job.get("run_dir") else None
+    )
+    if run_dir is None:
+        return {"handPose": [], "objectTracks": [], "depthFrames": []}
+    manifest = _read_json(run_dir / "run_manifest.json", {})
+    metadata = (manifest.get("source") or {}).get("metadata") or {}
+    resolution = metadata.get("resolution") or [1, 1]
+    width, height = (resolution + [1, 1])[:2] if isinstance(resolution, list) else (1, 1)
+    width, height = max(float(width), 1.0), max(float(height), 1.0)
+    fps = float(metadata.get("fps_nominal") or metadata.get("fps") or 30.0)
+    objects = _read_json(run_dir / "artifacts" / "perception" / "objects.json", {})
+    labels = objects.get("tracks") or {}
+    tracks: dict[str, dict] = {}
+    for frame_index, detections in (objects.get("frames") or {}).items():
+        for detection in detections or []:
+            track_id = str(detection.get("track_id"))
+            x1, y1, x2, y2 = detection.get("bbox_xyxy_px") or (0, 0, 0, 0)
+            record = tracks.setdefault(track_id, {
+                "id": track_id,
+                "className": detection.get("label") or labels.get(track_id) or "object",
+                "score": detection.get("score"),
+                "calibrated": False,
+                "frames": [],
+            })
+            record["frames"].append({
+                "timestamp": int(frame_index) / fps,
+                "bbox": [x1 / width, y1 / height, (x2 - x1) / width, (y2 - y1) / height],
+            })
+    return {"handPose": [], "objectTracks": list(tracks.values()), "depthFrames": []}
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
+def _recover_stale_session(db: DBSession, session: SessionModel) -> None:
+    """Turn a dead worker heartbeat into a retryable failure."""
+    if session.status != "running" or session.heartbeat_at is None:
+        return
+    heartbeat = session.heartbeat_at
+    if heartbeat.tzinfo is None:
+        heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+    stale_after = int(os.getenv("ACTUATE_STALE_RUN_SECONDS", "120"))
+    if (datetime.now(timezone.utc) - heartbeat).total_seconds() <= stale_after:
+        return
+    message = (
+        f"Worker heartbeat stopped more than {stale_after}s ago. Partial artifacts were "
+        "preserved; this run can be retried."
+    )
+    session.status = "failed"
+    session.last_error = message
+    for row in db.query(PipelineRun).filter(
+        PipelineRun.session_id == session.id,
+        PipelineRun.status == "running",
+    ).all():
+        row.status = "failed"
+        row.completed_at = datetime.now(timezone.utc)
+        row.error_message = message
+    db.commit()
+
+
 def _read_json(path: Path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -383,7 +516,28 @@ def _local_result_payload(session_id: str, *, include_internal: bool = False) ->
         _public_artifact(source_video, "source_video") if source_video else None
     )
     pointer_path = processed_root / "job_result.json"
-    if not pointer_path.exists():
+    job = _read_json(pointer_path, {}) if pointer_path.exists() else {}
+    run_dir = None
+    if job.get("run_dir"):
+        run_dir = (processed_root / Path(job["run_dir"])).resolve()
+    else:
+        # Recover artifacts produced before a native abort or by an older worker that never
+        # reached its final pointer write.
+        candidates = sorted(
+            processed_root.glob("attempts/**/canonical.json"),
+            key=lambda path: path.stat().st_mtime,
+        )
+        if candidates:
+            run_dir = candidates[-1].parent.resolve()
+            job = {
+                "summary": {"status": "recovered_partial"},
+                "certificate": {},
+                "exports": [],
+                "artifact_errors": [
+                    "Worker finalization did not complete; canonical artifacts were recovered."
+                ],
+            }
+    if run_dir is None:
         return {
             "session_id": session_id,
             "ready": False,
@@ -395,9 +549,6 @@ def _local_result_payload(session_id: str, *, include_internal: bool = False) ->
             ),
         }
 
-    job = _read_json(pointer_path, {})
-    relative_run = Path(job.get("run_dir", ""))
-    run_dir = (processed_root / relative_run).resolve()
     try:
         run_dir.relative_to(processed_root)
     except ValueError as exc:
@@ -413,11 +564,17 @@ def _local_result_payload(session_id: str, *, include_internal: bool = False) ->
         ("contact-sheet.png", "contact_sheet"),
         ("canonical.json", "canonical"),
         ("run_manifest.json", "manifest"),
+        ("checkpoint.json", "checkpoint"),
+        ("review_route.json", "review_route"),
         ("pipeline.rrd", "rerun"),
     ):
         path = run_dir / filename
         if path.is_file():
             artifacts.append(_public_artifact(path, kind))
+
+    for path in sorted((run_dir / "artifacts").glob("**/*")):
+        if path.is_file():
+            artifacts.append(_public_artifact(path, "pipeline_artifact"))
 
     for record in job.get("exports", []):
         export_path = Path(STORAGE_ROOT).resolve() / record.get("path", "")
@@ -437,11 +594,41 @@ def _local_result_payload(session_id: str, *, include_internal: bool = False) ->
     )
     sim = checkpoint.get("_sim") or {}
     retarget = checkpoint.get("retarget") or {}
+    sampled = (manifest.get("result") or {}).get("sampled_source_frames") or []
+    source_meta = (manifest.get("source") or {}).get("metadata") or {}
+    source_frames = source_meta.get("frame_count")
+    processed_frames = len(canonical.get("frames") or sampled)
+    summary = dict(job.get("summary") or {})
+    summary.setdefault("num_frames", processed_frames)
+    summary["source_frames"] = source_frames
+    summary["coverage"] = (
+        processed_frames / source_frames
+        if isinstance(source_frames, int) and source_frames > 0
+        else None
+    )
+    summary["sampled"] = bool(
+        isinstance(source_frames, int) and source_frames > processed_frames
+    )
     payload = {
         "session_id": session_id,
         "ready": bool(canonical),
-        "summary": job.get("summary") or {},
+        "summary": summary,
         "certificate": job.get("certificate") or {},
+        "episode_evidence": {
+            "task": canonical.get("task"),
+            "task_paraphrases": canonical.get("task_paraphrases") or [],
+            "subtasks": canonical.get("subtasks") or [],
+            "action_intervals": canonical.get("action_intervals") or [],
+            "mistakes": (canonical.get("episode_meta") or {}).get("mistakes") or [],
+            "tier": canonical.get("tier"),
+            "consent": canonical.get("consent"),
+            "pii_status": canonical.get("pii_status"),
+            "deliverable": bool(
+                canonical.get("consent") == "granted"
+                and canonical.get("pii_status") == "passed"
+            ),
+            "derivation_notes": canonical.get("derivation_notes") or {},
+        },
         "retargeting": {
             "status": retarget.get("status", "not_run"),
             "note": retarget.get("note"),

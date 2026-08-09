@@ -31,7 +31,27 @@ export default function APIKeysPage() {
     }
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    let active = true;
+    void listWorkspaces()
+      .then(async (workspaces) => {
+        const workspace = workspaces[0];
+        if (!workspace) throw new Error("No workspace is available.");
+        const data = await getWorkspaceSettings(workspace.id);
+        if (!active) return;
+        setWorkspaceId(workspace.id);
+        setSettings(data);
+      })
+      .catch((caught) => {
+        if (active) setError((caught as Error).message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();

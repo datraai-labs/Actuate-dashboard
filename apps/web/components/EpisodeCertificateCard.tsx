@@ -22,13 +22,6 @@ export function EpisodeCertificateCard({ episode }: Props) {
       ? Math.round(episode.task_confidence * 100)
       : null;
 
-  const eligibilityColor =
-    episode.retargeting_eligible === "eligible"
-      ? "var(--color-success)"
-      : episode.retargeting_eligible === "ineligible"
-      ? "var(--color-danger)"
-      : "var(--color-warning)";
-
   return (
     <div className="card overflow-hidden">
       {/* Header */}
@@ -111,7 +104,7 @@ export function EpisodeCertificateCard({ episode }: Props) {
         {/* EIS Score */}
         <CertRow
           icon={<BarChart2 size={13} />}
-          label="EIS SCORE"
+          label="EIS SCORE · PROVISIONAL"
           value={
             eisPct !== null ? (
               <div className="flex items-center gap-2 w-full">

@@ -62,3 +62,25 @@ def test_completed_result_exposes_browser_preview_and_retarget_verdict(tmp_path,
         "reasons": [],
         "embodiments": ["franka_panda"],
     }
+
+
+def test_native_crash_without_pointer_still_exposes_canonical(tmp_path, monkeypatch):
+    session_id = "crashed"
+    monkeypatch.setattr(sessions, "STORAGE_ROOT", str(tmp_path))
+    run_dir = tmp_path / "processed" / session_id / "attempts" / "1" / "clip_out"
+    run_dir.mkdir(parents=True)
+    _write_json(run_dir / "canonical.json", {"frames": [{"frame_idx": 0}]})
+    _write_json(
+        run_dir / "run_manifest.json",
+        {
+            "source": {"metadata": {"frame_count": 100}},
+            "result": {"sampled_source_frames": [0]},
+        },
+    )
+
+    result = sessions._local_result_payload(session_id)
+
+    assert result["ready"] is True
+    assert result["summary"]["status"] == "recovered_partial"
+    assert result["summary"]["coverage"] == 0.01
+    assert any(item["kind"] == "canonical" for item in result["artifacts"])
