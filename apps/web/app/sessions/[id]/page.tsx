@@ -390,9 +390,14 @@ export default function SessionDetailPage() {
               <section className="border border-stone-300 bg-[#fafaf7]/80 p-4">
                 <p className="technical-label">Quality signals</p>
                 <div className="mt-4 space-y-3">
-                  <Signal label="Synchronization" hint="Cross-stream timestamp integrity; N/A means not measured." value={certificate.components?.sync_integrity} />
+                  <Signal label="Synchronization" hint="Cross-stream timestamp integrity; not measured means no valid signal was available." value={certificate.components?.sync_integrity} />
                   <Signal label="Calibration" hint="Completeness of measured camera/rig calibration." value={certificate.components?.calibration_completeness} />
-                  <Signal label="Perception" hint="Only calibrated model confidence contributes; raw scores are excluded." value={certificate.components?.perception_confidence} />
+                  <Signal
+                    label="Perception"
+                    hint="Unknown means the model emitted raw scores, but no calibration evidence makes them trustworthy as probabilities. The product will not fabricate 100%."
+                    value={certificate.components?.perception_confidence}
+                    unknownLabel="Unknown (uncalibrated)"
+                  />
                   <Signal label="IK convergence" hint="Fraction of robot targets solved by IK; only relevant when retargeting ran." value={certificate.components?.ik_convergence_rate} />
                 </div>
               </section>
@@ -491,13 +496,23 @@ function RecipeRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-function Signal({ label, value, hint }: { label: string; value?: number | null; hint: string }) {
+function Signal({
+  label,
+  value,
+  hint,
+  unknownLabel = "Not measured",
+}: {
+  label: string;
+  value?: number | null;
+  hint: string;
+  unknownLabel?: string;
+}) {
   const width = value == null ? 0 : Math.round(value * 100);
   return (
     <div>
       <div className="flex justify-between font-mono text-[9px] uppercase tracking-[0.06em] text-stone-500">
         <span title={hint}>{label} ⓘ</span>
-        <span>{value == null ? "N/A" : `${width}%`}</span>
+        <span>{value == null ? unknownLabel : `${width}%`}</span>
       </div>
       <div className="mt-1.5 h-1 bg-stone-200">
         <div className="h-1 bg-[#35aeb8]" style={{ width: `${width}%` }} />
