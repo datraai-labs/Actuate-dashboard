@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { updateConsent } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { listConsentSubjects, updateConsent } from "@/lib/api";
 import { ShieldCheck, ShieldOff, Clock, Loader2 } from "lucide-react";
 
 interface Props {
@@ -14,21 +14,33 @@ export function ConsentToggle({ sessionId, initialStatus, onUpdate }: Props) {
   const [status, setStatus] = useState(initialStatus);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [subjects, setSubjects] = useState("");
+
+  useEffect(() => {
+    listConsentSubjects(sessionId).then((records) => {
+      setSubjects(records.map((item) => item.subject_label).filter((value) => value !== "all_recorded_subjects").join(", "));
+    }).catch(() => undefined);
+  }, [sessionId]);
 
   async function handleGrant() {
-    await patch("granted");
+    const labels = subjects.split(",").map((value) => value.trim()).filter(Boolean);
+    if (!labels.length) {
+      setError("Add a pseudonymous label for every recorded subject.");
+      return;
+    }
+    await patch("granted", labels);
   }
   async function handleRevoke() {
     await patch("revoked");
   }
 
-  async function patch(next: "pending" | "granted" | "revoked") {
+  async function patch(next: "pending" | "granted" | "revoked", labels: string[] = []) {
     setLoading(true);
     setError(null);
     try {
-      await updateConsent(sessionId, next);
-      setStatus(next);
-      onUpdate?.(next);
+      const updated = await updateConsent(sessionId, next, labels);
+      setStatus(updated.consent_status);
+      onUpdate?.(updated.consent_status);
     } catch (e: unknown) {
       setError((e as Error).message);
     } finally {
@@ -42,16 +54,17 @@ export function ConsentToggle({ sessionId, initialStatus, onUpdate }: Props) {
     >
       <div className="flex items-start justify-between gap-4">
         <div>
-          <p className="text-xs uppercase tracking-[0.05em] text-white font-medium">Data Consent</p>
+          <p className="text-xs uppercase tracking-[0.05em] text-stone-900 font-medium">Data consent</p>
           <p className="text-[11px] mt-1 font-mono text-gray-500">
-            Controls whether this session&apos;s data may be used for model training.
+            Record every subject separately. Revocation is append-only and blocks every later export.
           </p>
         </div>
 
         <ConsentBadge status={status} />
       </div>
 
-      <div className="flex items-center gap-2 mt-4">
+      <label className="mt-4 block"><span className="font-mono text-[9px] uppercase tracking-[0.08em] text-stone-500">Pseudonymous subject labels</span><input className="input mt-1" value={subjects} onChange={(event) => setSubjects(event.target.value)} placeholder="operator-01, observer-02" /></label>
+      <div className="flex items-center gap-2 mt-3">
         <button
           className="btn btn-secondary text-xs"
           onClick={handleGrant}

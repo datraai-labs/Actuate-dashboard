@@ -46,8 +46,21 @@ export default function OverviewPage() {
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let active = true;
+    void getOverview()
+      .then((result) => {
+        if (active) setData(result);
+      })
+      .catch((caught) => {
+        if (active) setError((caught as Error).message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const metrics = [
     { label: "Datasets uploaded", value: data?.datasets_uploaded, icon: Database },

@@ -3,6 +3,7 @@ Database engine and session factory.
 Defaults to SQLite for local dev; switch to Postgres via DATABASE_URL env var.
 """
 import os
+from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 
@@ -25,9 +26,15 @@ class Base(DeclarativeBase):
 
 
 def init_db():
-    """Create all tables. Called on startup."""
-    from models import Workspace, User, Session, Episode, PipelineRun  # noqa: F401
-    Base.metadata.create_all(bind=engine)
+    """Bring the checked-in schema to head. Called on startup."""
+    from alembic import command
+    from alembic.config import Config
+
+    root = Path(__file__).resolve().parent
+    config = Config(str(root / "alembic.ini"))
+    config.set_main_option("script_location", str(root / "migrations"))
+    config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
+    command.upgrade(config, "head")
 
 
 def get_db():

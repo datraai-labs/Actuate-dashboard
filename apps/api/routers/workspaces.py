@@ -10,10 +10,28 @@ from sqlalchemy.orm import Session as DBSession
 
 from database import get_db
 from models import Workspace, APIKey, User
-from schemas import WorkspaceOut, APIKeyCreate, APIKeyOut, APIKeyCreated
+from schemas import (
+    WorkspaceOut, WorkspaceModeUpdate, APIKeyCreate, APIKeyOut, APIKeyCreated,
+)
 from auth import get_current_workspace, API_KEY_HEADER, generate_api_key
 
 router = APIRouter()
+
+
+@router.patch("/{workspace_id}/mode", response_model=WorkspaceOut)
+def update_workspace_mode(
+    workspace_id: str,
+    body: WorkspaceModeUpdate,
+    api_key_value: str | None = Depends(API_KEY_HEADER),
+    db: DBSession = Depends(get_db),
+):
+    workspace = get_current_workspace(api_key_value=api_key_value, db=db)
+    if workspace.id != workspace_id:
+        raise HTTPException(403, "Access denied")
+    workspace.mode = body.mode
+    db.commit()
+    db.refresh(workspace)
+    return workspace
 
 
 # ─── GET /workspaces/:id/settings ────────────────────────────────────────────

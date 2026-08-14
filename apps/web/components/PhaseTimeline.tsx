@@ -1,7 +1,7 @@
 "use client";
 
 import { PhaseSegment } from "@/lib/api";
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 interface Props {
   phases: PhaseSegment[];
@@ -19,26 +19,23 @@ const PHASE_COLORS: Record<string, string> = {
 };
 
 export function PhaseTimeline({ phases, currentTime, duration, onSeek }: Props) {
-  const barRef = useRef<HTMLDivElement>(null);
   const [hovered, setHovered] = useState<{ phase: PhaseSegment; x: number } | null>(null);
 
   const totalDuration = duration > 0 ? duration : phases[phases.length - 1]?.endTime ?? 1;
 
   function handleClick(e: React.MouseEvent) {
-    if (!barRef.current) return;
-    const rect = barRef.current.getBoundingClientRect();
+    const rect = e.currentTarget.getBoundingClientRect();
     const frac = (e.clientX - rect.left) / rect.width;
     onSeek(Math.max(0, Math.min(frac * totalDuration, totalDuration)));
   }
 
   function handleMouseMove(e: React.MouseEvent) {
-    if (!barRef.current) return;
-    const rect = barRef.current.getBoundingClientRect();
+    const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const frac = x / rect.width;
     const t = frac * totalDuration;
     const phase = phases.find((p) => t >= p.startTime && t <= p.endTime);
-    if (phase) setHovered({ phase, x });
+    if (phase) setHovered({ phase, x: Math.max(0, Math.min(x, rect.width - 120)) });
     else setHovered(null);
   }
 
@@ -55,7 +52,6 @@ export function PhaseTimeline({ phases, currentTime, duration, onSeek }: Props) 
 
       {/* Segment bar */}
       <div
-        ref={barRef}
         className="relative h-8 border cursor-pointer select-none"
         style={{ background: "#050505", borderColor: "var(--color-surface-border)" }}
         onClick={handleClick}
@@ -94,7 +90,7 @@ export function PhaseTimeline({ phases, currentTime, duration, onSeek }: Props) 
           <div
             className="absolute bottom-full mb-1 px-2 py-1 text-[10px] font-mono pointer-events-none z-20 whitespace-nowrap"
             style={{
-              left: Math.min(hovered.x, barRef.current!.clientWidth - 120),
+              left: hovered.x,
               background: "#000000",
               border: "1px solid var(--color-surface-border)",
               color: "white",

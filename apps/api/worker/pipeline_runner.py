@@ -1,15 +1,20 @@
-"""Run Actuate Core for a dashboard job.
+"""Crash-resilient dashboard orchestration for Actuate Core.
 
-The dashboard is an orchestration client, not a second processing pipeline.  This
-worker imports the public Actuate SDK and records its reporter callbacks in the
-dashboard database.  No CLI command or frontend-triggered shell process is used.
+The API process never imports CUDA/PyTorch/TensorFlow. Processing, preview rendering, and
+each exporter run in separate child interpreters so native library conflicts cannot strand the
+session at 100%. The canonical result pointer is persisted before optional exports start.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
+import uuid
+from urllib.parse import unquote, urlparse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,16 +27,13 @@ ACTUATE_CORE_ROOT = Path(
 ).expanduser().resolve()
 
 PIPELINE_STAGES = [
-    "ingest",
-    "perceive",
-    "canonical",
-    "label_actions",
-    "retarget",
-    "certify",
-    "language",
-    "package",
-    "viz",
+    "ingest", "perceive", "canonical", "label_actions", "retarget",
+    "certify", "language", "package", "viz",
 ]
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _seconds_between(start: datetime, end: datetime) -> float:
@@ -42,43 +44,63 @@ def _seconds_between(start: datetime, end: datetime) -> float:
     return (end - start).total_seconds()
 
 
-def _install_actuate_core() -> None:
-    """Make a sibling Actuate checkout importable in local development."""
-    src = ACTUATE_CORE_ROOT / "src"
-    if not src.exists():
-        raise RuntimeError(
-            f"Actuate Core was not found at {ACTUATE_CORE_ROOT}. "
-            "Set ACTUATE_CORE_ROOT to the Actuate-Pipeline checkout."
-        )
-    value = str(src)
-    if value not in sys.path:
-        sys.path.insert(0, value)
+def _atomic_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
-def _finish_failed_stage(db, session_id: str, message: str) -> None:
-    from models import PipelineRun
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
 
-    run = (
-        db.query(PipelineRun)
-        .filter(
-            PipelineRun.session_id == session_id,
-            PipelineRun.status == "running",
-        )
-        .order_by(PipelineRun.started_at.desc())
-        .first()
+
+def _python_for(format_name: str | None = None) -> str:
+    if format_name == "lerobot_v3" and os.getenv("ACTUATE_LEROBOT_PYTHON"):
+        return os.environ["ACTUATE_LEROBOT_PYTHON"]
+    if format_name == "rlds" and os.getenv("ACTUATE_RLDS_PYTHON"):
+        return os.environ["ACTUATE_RLDS_PYTHON"]
+    configured = os.getenv("ACTUATE_CORE_PYTHON")
+    candidate = ACTUATE_CORE_ROOT / ".venv" / "bin" / "python"
+    return configured or (str(candidate) if candidate.is_file() else sys.executable)
+
+
+def _child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    api_root = str(Path(__file__).resolve().parents[1])
+    core_src = str(ACTUATE_CORE_ROOT / "src")
+    env["ACTUATE_CORE_ROOT"] = str(ACTUATE_CORE_ROOT)
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [api_root, core_src, env.get("PYTHONPATH")])
     )
-    if run:
-        run.status = "failed"
-        run.completed_at = datetime.now(timezone.utc)
-        run.error_message = message
-        if run.started_at:
-            run.duration_seconds = _seconds_between(run.started_at, run.completed_at)
-        db.commit()
+    return env
+
+
+@contextlib.contextmanager
+def _gpu_admission_lock():
+    """Serialize GPU jobs across API/RQ processes unless explicitly disabled."""
+    lock_path = STORAGE_ROOT.resolve() / ".actuate-gpu.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = lock_path.open("a+")
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        stream.close()
 
 
 def _artifact_record(path: Path, storage_root: Path) -> dict:
-    resolved = path.resolve()
-    relative = resolved.relative_to(storage_root.resolve())
+    relative = path.resolve().relative_to(storage_root.resolve())
     return {
         "name": path.name,
         "path": relative.as_posix(),
@@ -87,41 +109,242 @@ def _artifact_record(path: Path, storage_root: Path) -> dict:
     }
 
 
+def _set_stage_failed(db, session_id: str, message: str) -> None:
+    from models import PipelineRun
+
+    run = (
+        db.query(PipelineRun)
+        .filter(PipelineRun.session_id == session_id, PipelineRun.status == "running")
+        .order_by(PipelineRun.started_at.desc())
+        .first()
+    )
+    if run:
+        run.status = "failed"
+        run.completed_at = _now()
+        run.error_message = message
+        if run.started_at:
+            run.duration_seconds = _seconds_between(run.started_at, run.completed_at)
+        db.commit()
+
+
+def _subjects_granted(db, session_id: str) -> bool:
+    from models import ConsentEvent
+
+    rows = (
+        db.query(ConsentEvent)
+        .filter(ConsentEvent.session_id == session_id)
+        .order_by(ConsentEvent.created_at.asc(), ConsentEvent.id.asc())
+        .all()
+    )
+    latest = {row.subject_label: row.status for row in rows}
+    return bool(latest) and set(latest.values()) == {"granted"}
+
+
+def _run_child(
+    mode: str,
+    request: dict,
+    work_dir: Path,
+    *,
+    format_name: str | None = None,
+    on_event=None,
+    on_heartbeat=None,
+) -> tuple[int, dict, Path]:
+    token = f"{mode}-{format_name or 'core'}"
+    request_path = work_dir / f"{token}-request.json"
+    result_path = work_dir / f"{token}-result.json"
+    events_path = work_dir / "events.jsonl"
+    log_path = work_dir / f"{token}.log"
+    _atomic_json(request_path, request)
+    result_path.unlink(missing_ok=True)
+    if mode == "process":
+        events_path.unlink(missing_ok=True)
+
+    command = [
+        _python_for(format_name), "-m", "worker.core_task", mode,
+        "--request", str(request_path), "--result", str(result_path),
+    ]
+    if mode == "process":
+        command.extend(["--events", str(events_path)])
+
+    offset = 0
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(
+            command,
+            cwd=Path(__file__).resolve().parents[1],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=_child_env(),
+        )
+        while process.poll() is None:
+            if on_heartbeat:
+                on_heartbeat()
+            if on_event and events_path.exists():
+                with events_path.open("r", encoding="utf-8") as events:
+                    events.seek(offset)
+                    for line in events:
+                        try:
+                            on_event(json.loads(line))
+                        except (ValueError, TypeError):
+                            continue
+                    offset = events.tell()
+            time.sleep(0.5)
+        return_code = process.returncode
+    if on_event and events_path.exists():
+        with events_path.open("r", encoding="utf-8") as events:
+            events.seek(offset)
+            for line in events:
+                try:
+                    on_event(json.loads(line))
+                except (ValueError, TypeError):
+                    continue
+    return return_code, _read_json(result_path), log_path
+
+
+def _discover_partial(attempt_root: Path) -> Path | None:
+    candidates = sorted(attempt_root.rglob("canonical.json"), key=lambda p: p.stat().st_mtime)
+    return candidates[-1].resolve() if candidates else None
+
+
+def _canonical_video(canonical: dict, fallback: Path) -> Path:
+    """Use the exact image stream the privacy-certified canonical references."""
+    frames = canonical.get("frames") or []
+    images = frames[0].get("images") if frames else None
+    uri = next(iter(images.values())).get("uri") if images else None
+    if isinstance(uri, str) and uri.startswith("file://"):
+        candidate = Path(unquote(urlparse(uri).path)).resolve()
+    elif isinstance(uri, str) and "://" not in uri:
+        candidate = Path(uri).expanduser().resolve()
+    else:
+        candidate = fallback.resolve()
+    if not candidate.is_file():
+        raise RuntimeError(f"Canonical video reference does not exist: {candidate}")
+    if canonical.get("pii_status") == "passed" and "redacted" not in candidate.name.lower():
+        raise RuntimeError(
+            "PII status is passed but the canonical image stream is not the redacted file"
+        )
+    return candidate
+
+
+def _persist_episode(db, session_id: str, canonical: dict, embodiment: str) -> None:
+    """Project the canonical certificate into the dashboard's queryable review catalog."""
+    from models import Episode
+
+    meta = canonical.get("episode_meta") or {}
+    quality = meta.get("quality")
+    eligibility = (canonical.get("retarget_eligibility") or {}).get(embodiment)
+    verdict = "eligible" if eligibility is True else "ineligible" if eligibility is False else "needs_review"
+    notes = canonical.get("derivation_notes") or {}
+    disagreement = any("disagree" in str(value).lower() for value in notes.values())
+    phases = [
+        {
+            "phase": interval.get("action_label", "unknown"),
+            "startTime": interval.get("start_time", 0.0),
+            "endTime": interval.get("end_time", 0.0),
+            "primitives": [interval.get("actor")] if interval.get("actor") else [],
+        }
+        for interval in canonical.get("action_intervals") or []
+    ]
+    paraphrases = canonical.get("task_paraphrases") or []
+    db.add(Episode(
+        id=str(uuid.uuid4()),
+        session_id=session_id,
+        episode_id_str=canonical.get("episode_id") or f"{session_id[:8]}_ep00",
+        task_label=canonical.get("task"),
+        task_confidence=None,
+        eis_score=(quality / 5.0) if isinstance(quality, (int, float)) else None,
+        retargeting_eligible=verdict,
+        recommended_use=canonical.get("tier"),
+        language_instruction=(paraphrases[0] if paraphrases else canonical.get("task")),
+        object_class=None,
+        needs_human_review=bool(disagreement or verdict == "needs_review"),
+        task_classification_disagreement=disagreement,
+        confidence_tree_json=None,
+        phases_json=phases,
+    ))
+    db.commit()
+
+
+def get_product_capabilities() -> dict:
+    """Read the pipeline registries in the lightweight Core environment."""
+    work_dir = STORAGE_ROOT.resolve() / "system" / f"capabilities-{time.time_ns()}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    code, payload, _ = _run_child("capabilities", {}, work_dir)
+    if code != 0 or not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or "Could not read Actuate capabilities")
+    payload["exports"] = [
+        {"id": "canonical", "enabled": True, "status": "Native canonical artifact."},
+        {
+            "id": "lerobot_v3",
+            "enabled": bool(os.getenv("ACTUATE_LEROBOT_PYTHON")),
+            "status": (
+                "Isolated LeRobot worker configured; trust gates still apply."
+                if os.getenv("ACTUATE_LEROBOT_PYTHON")
+                else "Unavailable until an isolated ACTUATE_LEROBOT_PYTHON is configured."
+            ),
+        },
+        {
+            "id": "rlds",
+            "enabled": bool(os.getenv("ACTUATE_RLDS_PYTHON")),
+            "status": (
+                "Isolated TensorFlow worker configured."
+                if os.getenv("ACTUATE_RLDS_PYTHON")
+                else "Unavailable until an isolated ACTUATE_RLDS_PYTHON is configured."
+            ),
+        },
+    ]
+    return payload
+
+
 def run_pipeline_job(session_id: str) -> None:
-    """Process one uploaded session through the shared Actuate Core SDK."""
     from database import SessionLocal
     from models import PipelineRun, Session as SessionModel
 
     db = SessionLocal()
     session = None
+    processed_root = (STORAGE_ROOT / "processed" / session_id).resolve()
+    processed_root.mkdir(parents=True, exist_ok=True)
+    attempt_id = _now().strftime("%Y%m%dT%H%M%S%fZ")
+    attempt_root = processed_root / "attempts" / attempt_id
+    attempt_root.mkdir(parents=True, exist_ok=True)
+    job_result_path = processed_root / "job_result.json"
+
     try:
         session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
-        if not session:
+        if session is None:
             raise RuntimeError(f"Session {session_id} was not found")
         if not session.raw_video_path:
             raise RuntimeError("This session has no uploaded video")
+        if session.consent_status != "granted" or not _subjects_granted(db, session_id):
+            raise RuntimeError("Every recorded subject needs an explicit current consent grant")
 
         session.status = "running"
+        session.heartbeat_at = _now()
+        session.last_error = None
+        session.attempt_count = (session.attempt_count or 0) + 1
         db.query(PipelineRun).filter(PipelineRun.session_id == session_id).delete()
         for stage in PIPELINE_STAGES:
             db.add(PipelineRun(session_id=session_id, stage=stage, status="pending"))
         db.commit()
-
         runs = {
-            row.stage: row
-            for row in db.query(PipelineRun)
-            .filter(PipelineRun.session_id == session_id)
-            .all()
+            row.stage: row for row in db.query(PipelineRun)
+            .filter(PipelineRun.session_id == session_id).all()
         }
-        runs[PIPELINE_STAGES[0]].status = "running"
-        runs[PIPELINE_STAGES[0]].started_at = datetime.now(timezone.utc)
+        runs["ingest"].status = "running"
+        runs["ingest"].started_at = _now()
         db.commit()
 
-        def report(stage: str, event: str, note: str) -> None:
+        def heartbeat() -> None:
+            session.heartbeat_at = _now()
+            db.commit()
+
+        def report(payload: dict) -> None:
+            stage = payload.get("stage")
+            event = payload.get("event")
+            note = str(payload.get("note") or "")
             run = runs.get(stage)
             if run is None:
                 return
-            now = datetime.now(timezone.utc)
+            now = _now()
             if event == "info":
                 run.log_output = "\n".join(filter(None, [run.log_output, note]))
             elif event == "flag":
@@ -129,6 +352,10 @@ def run_pipeline_job(session_id: str) -> None:
                     run.status = "running"
                     run.started_at = now
                 run.log_output = "\n".join(filter(None, [run.log_output, f"Warning: {note}"]))
+            elif event == "failed":
+                run.status = "failed"
+                run.error_message = note
+                run.completed_at = now
             else:
                 if run.started_at is None:
                     run.started_at = now
@@ -136,107 +363,152 @@ def run_pipeline_job(session_id: str) -> None:
                 run.completed_at = now
                 run.duration_seconds = _seconds_between(run.started_at, now)
                 run.log_output = "\n".join(filter(None, [run.log_output, note]))
-                stage_index = PIPELINE_STAGES.index(stage)
-                if stage_index + 1 < len(PIPELINE_STAGES):
-                    next_run = runs[PIPELINE_STAGES[stage_index + 1]]
+                index = PIPELINE_STAGES.index(stage)
+                if index + 1 < len(PIPELINE_STAGES):
+                    next_run = runs[PIPELINE_STAGES[index + 1]]
                     if next_run.status == "pending":
                         next_run.status = "running"
                         next_run.started_at = now
+            session.heartbeat_at = now
             db.commit()
 
-        _install_actuate_core()
-        import actuate
-
         config = session.config_json or {}
-        processed_root = (STORAGE_ROOT / "processed" / session_id).resolve()
-        processed_root.mkdir(parents=True, exist_ok=True)
-        (processed_root / "job_result.json").unlink(missing_ok=True)
-        attempt_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        attempt_root = processed_root / "attempts" / attempt_id
         source_dir = Path(session.raw_video_path).resolve().parent
-
-        # Use the explicitly configured model first.  The checked-in local demo model
-        # is a convenience for this workspace; other installs skip retargeting honestly
-        # until a trained model is supplied.
-        arm_model_value = os.getenv("ACTUATE_ARM_MODEL")
-        arm_model = Path(arm_model_value).expanduser() if arm_model_value else (
+        arm_value = os.getenv("ACTUATE_ARM_MODEL")
+        arm_model = Path(arm_value).expanduser() if arm_value else (
             ACTUATE_CORE_ROOT / "out" / "local-auth" / "models"
             / f"{config.get('embodiment') or 'franka_panda'}_root_frame.pt"
         )
-        retarget = {"arm_model": str(arm_model)} if arm_model.exists() else {}
+        process_request = {
+            "source": str(source_dir),
+            "out": str(attempt_root),
+            "rig": config.get("rig") or "head_mounted",
+            "embodiment": config.get("embodiment") or "franka_panda",
+            "task": config.get("task"),
+            # None means every frame. Sampling is only possible through an explicit,
+            # persisted setting and is surfaced in result coverage.
+            "max_frames": config.get("max_frames"),
+            "consent": session.consent_status,
+            "redact_pii": bool(config.get("redact_pii", True)),
+            "viz": bool(config.get("viz", False)),
+            "arm_model": str(arm_model) if arm_model.is_file() else None,
+        }
 
-        run = actuate.process(
-            source=str(source_dir),
-            out=attempt_root,
-            rig=config.get("rig") or "head_mounted",
-            embodiment=config.get("embodiment") or "franka_panda",
-            task=config.get("task"),
-            max_frames=int(os.getenv("ACTUATE_MAX_FRAMES", "45")),
-            retarget=retarget,
-            reporter=report,
-            # process() makes a billed VLM call before stage 1 when no task is supplied.
-            # Keep it opt-in so a dashboard run never silently bills the Anthropic account.
-            auto_task=os.getenv("ACTUATE_AUTO_TASK", "false").lower() == "true",
-            # viz OFF by default: the Rerun writer segfaults (exit 139) on small GPUs and
-            # takes the API process down with it. Opt in per-session with config {"viz": true}.
-            viz=bool(config.get("viz", False)),
+        with _gpu_admission_lock():
+            code, core_result, core_log = _run_child(
+                "process", process_request, attempt_root,
+                on_event=report, on_heartbeat=heartbeat,
+            )
+
+        canonical_path = (
+            Path(core_result["canonical_path"]).resolve()
+            if core_result.get("ok") and core_result.get("canonical_path")
+            else _discover_partial(attempt_root)
         )
-        run_dir = Path(run.canonical_path).resolve().parent
-
-        artifact_errors: list[str] = []
-        requested_outputs = set(config.get("outputs") or [])
-        export_records: list[dict] = []
-        for requested, sdk_format in (
-            ("lerobot_v3", "lerobot_v3"),
-            ("rlds", "rlds"),
-        ):
-            if requested not in requested_outputs:
-                continue
-            try:
-                export_dir = run_dir / "exports" / requested
-                result = run.export(sdk_format, path=export_dir)
-                archive_base = run_dir / "exports" / requested
-                archive_path = Path(
-                    shutil.make_archive(str(archive_base), "zip", root_dir=export_dir)
-                )
-                export_records.append(
-                    {
-                        **_artifact_record(archive_path, STORAGE_ROOT),
-                        "kind": "export",
-                        "format": requested,
-                        "frames": result.n_frames,
-                    }
-                )
-            except Exception as exc:
-                artifact_errors.append(f"{requested}: {type(exc).__name__}: {exc}")
-
-        try:
-            from actuate.viz.preview import render_run_preview
-
-            render_run_preview(run_dir)
-        except Exception as exc:
-            artifact_errors.append(f"preview: {type(exc).__name__}: {exc}")
-
+        if canonical_path is None:
+            error = core_result.get("error") or f"Actuate Core child exited with code {code}"
+            raise RuntimeError(error)
+        run_dir = canonical_path.parent
+        run_dir.relative_to(processed_root)
+        canonical = _read_json(canonical_path)
+        _persist_episode(
+            db,
+            session_id,
+            canonical,
+            config.get("embodiment") or "franka_panda",
+        )
+        summary = core_result.get("summary") or {
+            "status": "partial",
+            "num_frames": len(canonical.get("frames") or []),
+        }
         job_result = {
             "run_dir": run_dir.relative_to(processed_root).as_posix(),
-            "summary": run.summary(),
-            "certificate": run.certificate(),
-            "exports": export_records,
-            "artifact_errors": artifact_errors,
+            "summary": summary,
+            "certificate": core_result.get("certificate") or {},
+            "exports": [],
+            "artifact_errors": [],
+            "processing_exit_code": code,
+            "processing_log": core_log.relative_to(processed_root).as_posix(),
         }
-        (processed_root / "job_result.json").write_text(
-            json.dumps(job_result, indent=2), encoding="utf-8"
-        )
+        # This pointer is the dashboard's artifact contract. Persist it before preview or
+        # TensorFlow/LeRobot initialization so real canonical output survives those failures.
+        _atomic_json(job_result_path, job_result)
 
+        if code != 0 or not core_result.get("ok"):
+            raise RuntimeError(
+                core_result.get("error") or f"Actuate Core child exited with code {code}"
+            )
+
+        requested_outputs = set(config.get("outputs") or [])
+        video = _canonical_video(canonical, Path(session.raw_video_path))
+        for requested in ("lerobot_v3", "rlds"):
+            if requested not in requested_outputs:
+                continue
+            required_interpreter = {
+                "lerobot_v3": "ACTUATE_LEROBOT_PYTHON",
+                "rlds": "ACTUATE_RLDS_PYTHON",
+            }[requested]
+            if not os.getenv(required_interpreter):
+                job_result["artifact_errors"].append(
+                    f"{requested}: isolated worker is not configured ({required_interpreter})"
+                )
+                _atomic_json(job_result_path, job_result)
+                continue
+            db.refresh(session)
+            if session.consent_status != "granted" or not _subjects_granted(db, session_id):
+                job_result["artifact_errors"].append(
+                    f"{requested}: per-subject consent is not currently granted; export refused"
+                )
+                _atomic_json(job_result_path, job_result)
+                continue
+            export_dir = run_dir / "exports" / requested
+            code, exported, _ = _run_child(
+                "export",
+                {
+                    "format": requested,
+                    "canonical_path": str(canonical_path),
+                    "destination": str(export_dir),
+                    "video": str(video),
+                    "embodiment": config.get("embodiment") or "franka_panda",
+                },
+                attempt_root,
+                format_name=requested,
+                on_heartbeat=heartbeat,
+            )
+            if code == 0 and exported.get("ok"):
+                archive = Path(shutil.make_archive(str(export_dir), "zip", root_dir=export_dir))
+                job_result["exports"].append({
+                    **_artifact_record(archive, STORAGE_ROOT),
+                    "kind": "export",
+                    "format": requested,
+                    "frames": exported.get("frames"),
+                })
+            else:
+                job_result["artifact_errors"].append(
+                    f"{requested}: {exported.get('error') or f'child exited with code {code}'}"
+                )
+            _atomic_json(job_result_path, job_result)
+
+        code, preview, _ = _run_child(
+            "preview", {"run_dir": str(run_dir)}, attempt_root, on_heartbeat=heartbeat
+        )
+        if code != 0 or not preview.get("ok"):
+            job_result["artifact_errors"].append(
+                f"preview: {preview.get('error') or f'child exited with code {code}'}"
+            )
+        _atomic_json(job_result_path, job_result)
         session.status = "completed"
+        session.heartbeat_at = _now()
         db.commit()
-    except Exception as exc:
+    except BaseException as exc:
         message = f"{type(exc).__name__}: {exc}"
-        _finish_failed_stage(db, session_id, message)
+        _set_stage_failed(db, session_id, message)
         if session is None:
             session = db.query(SessionModel).filter(SessionModel.id == session_id).first()
         if session:
             session.status = "failed"
+            session.last_error = message
+            session.heartbeat_at = _now()
             db.commit()
         print(f"[worker] Pipeline failed for {session_id}: {message}")
     finally:

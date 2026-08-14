@@ -4,7 +4,7 @@ Pydantic request/response schemas.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -12,15 +12,21 @@ from pydantic import BaseModel, Field
 class WorkspaceCreate(BaseModel):
     name: str
     slug: str
+    mode: Literal["lab", "company", "individual"] = "individual"
 
 
 class WorkspaceOut(BaseModel):
     id: str
     name: str
     slug: str
+    mode: str
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class WorkspaceModeUpdate(BaseModel):
+    mode: Literal["lab", "company", "individual"]
 
 
 # ─── API Key ──────────────────────────────────────────────────────────────────
@@ -48,15 +54,55 @@ class APIKeyCreated(APIKeyOut):
 
 # ─── Session ──────────────────────────────────────────────────────────────────
 class SessionConfig(BaseModel):
-    imu_source: str = Field(default="internal", pattern="^(internal|external|none)$")
-    depth_mode: str = Field(default="monocular_estimate", pattern="^(stereo|lidar|monocular_estimate)$")
     task: Optional[str] = None
     rig: Optional[str] = None
     embodiment: Optional[str] = None
     outputs: List[str] = Field(default_factory=list)
-    episode_split_threshold: Optional[float] = None
-    min_episode_duration: Optional[float] = None
-    target_task_label: Optional[str] = None
+    redact_pii: bool = True
+    max_frames: Optional[int] = Field(default=None, ge=2)
+    model_config = {"extra": "forbid"}
+
+
+class UploadInit(BaseModel):
+    workspace_id: str
+    name: str
+    filename: str
+    size_bytes: int = Field(gt=0)
+    sha256: Optional[str] = Field(default=None, pattern="^[a-fA-F0-9]{64}$")
+    config: SessionConfig = Field(default_factory=SessionConfig)
+
+
+class SourceImportItem(BaseModel):
+    name: str
+    uri: str
+
+
+class S3Role(BaseModel):
+    role_arn: str = Field(pattern="^arn:aws:iam::[0-9]{12}:role/.+")
+    external_id: Optional[str] = None
+    region: str = "us-east-1"
+
+
+class SourceImportRequest(BaseModel):
+    workspace_id: str
+    source_type: Literal["huggingface", "s3"]
+    items: List[SourceImportItem] = Field(min_length=1, max_length=100)
+    config: SessionConfig = Field(default_factory=SessionConfig)
+    hf_token: Optional[str] = None
+    s3_role: Optional[S3Role] = None
+
+
+class HuggingFaceSearch(BaseModel):
+    query: str = ""
+    limit: int = Field(default=20, ge=1, le=50)
+    token: Optional[str] = None
+
+
+class S3Browse(BaseModel):
+    bucket: str
+    prefix: str = ""
+    role: S3Role
+    continuation_token: Optional[str] = None
 
 
 class SessionCreate(BaseModel):
@@ -67,6 +113,13 @@ class SessionCreate(BaseModel):
 
 class ConsentUpdate(BaseModel):
     consent_status: str = Field(..., pattern="^(pending|granted|revoked)$")
+    subject_labels: List[str] = Field(default_factory=list, max_length=100)
+
+
+class ConsentSubjectOut(BaseModel):
+    subject_label: str
+    status: str
+    updated_at: datetime
 
 
 class PipelineRunTrigger(BaseModel):
@@ -80,9 +133,14 @@ class SessionOut(BaseModel):
     status: str
     consent_status: str
     created_at: datetime
+    source: str
+    source_uri: Optional[str]
     raw_video_path: Optional[str]
     raw_imu_path: Optional[str]
     config_json: Optional[dict]
+    heartbeat_at: Optional[datetime]
+    last_error: Optional[str]
+    attempt_count: int
 
     model_config = {"from_attributes": True}
 

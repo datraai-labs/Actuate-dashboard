@@ -8,7 +8,6 @@ interface Props {
   overlays: EpisodeOverlays | null;
   showHandPose: boolean;
   showBoundingBoxes: boolean;
-  showDepth: boolean;
   onTimeUpdate: (time: number) => void;
   onDurationChange: (duration: number) => void;
   seekTo?: number;
@@ -29,7 +28,6 @@ export function VideoPlayer({
   overlays,
   showHandPose,
   showBoundingBoxes,
-  showDepth,
   onTimeUpdate,
   onDurationChange,
   seekTo,
@@ -122,14 +120,16 @@ export function VideoPlayer({
           ctx.fillStyle = "white";
           ctx.font = "bold 11px monospace";
           ctx.fillText(
-            `${track.className} ${Math.round(track.confidence * 100)}%`,
+            track.calibrated && track.score != null
+              ? `${track.className} ${Math.round(track.score * 100)}% calibrated`
+              : `${track.className} detector output`,
             rx + 4,
             ry - 5
           );
         }
       }
     },
-    [overlays, showHandPose, showBoundingBoxes, showDepth]
+    [overlays, showHandPose, showBoundingBoxes]
   );
 
   // Sync canvas on every animation frame while video plays

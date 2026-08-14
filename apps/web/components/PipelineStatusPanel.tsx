@@ -33,6 +33,8 @@ export function PipelineStatusPanel({
   const runsByStage = Object.fromEntries(
     pipelineRuns.map((r) => [r.stage, r])
   );
+  const completedCount = pipelineRuns.filter((run) => run.status === "completed").length;
+  const skippedCount = pipelineRuns.filter((run) => run.status === "skipped").length;
 
   return (
     <div className="card overflow-hidden">
@@ -47,7 +49,7 @@ export function PipelineStatusPanel({
             {sessionStatus === "running"
               ? `Running · ${currentStage ? STAGE_LABELS[currentStage] ?? currentStage : "…"}`
               : sessionStatus === "completed"
-              ? "All stages completed"
+              ? `${completedCount} completed · ${skippedCount} skipped`
               : sessionStatus === "failed"
               ? "Pipeline failed"
               : sessionStatus === "queued"
@@ -90,10 +92,11 @@ export function PipelineStatusPanel({
           const status = run?.status ?? "pending";
 
           return (
-            <div key={stage} className="stage-row">
-              <StageIcon status={status} />
-              <div className="flex-1 min-w-0">
-                <span
+            <div key={stage} className="border-b border-black/5 last:border-0 py-2">
+              <div className="stage-row !py-0">
+                <StageIcon status={status} />
+                <div className="flex-1 min-w-0">
+                  <span
                   className="text-xs tracking-[0.02em]"
                   style={{
                     color:
@@ -106,24 +109,32 @@ export function PipelineStatusPanel({
                         : "#666666",
                     fontWeight: status === "running" ? 600 : 400,
                   }}
-                >
-                  {STAGE_LABELS[stage]}
-                </span>
-              </div>
-              {run?.duration_seconds != null && (
-                <span
+                  >
+                    {STAGE_LABELS[stage]}
+                  </span>
+                </div>
+                {run?.duration_seconds != null && (
+                  <span
                   className="text-[10px] font-mono tabular-nums"
                   style={{ color: "#666666" }}
-                >
-                  {run.duration_seconds.toFixed(1)}s
-                </span>
-              )}
-              {status === "running" && (
-                <Loader2
+                  >
+                    {run.duration_seconds.toFixed(1)}s
+                  </span>
+                )}
+                {status === "running" && (
+                  <Loader2
                   size={11}
                   className="animate-spin flex-shrink-0"
                   style={{ color: "var(--color-brand-500)" }}
-                />
+                  />
+                )}
+              </div>
+              {(run?.log_output || run?.error_message) && (
+                <p className={`ml-6 mt-1 whitespace-pre-wrap font-mono text-[9px] leading-4 ${
+                  status === "failed" ? "text-red-800" : "text-stone-500"
+                }`}>
+                  {run.error_message || run.log_output}
+                </p>
               )}
             </div>
           );

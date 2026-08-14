@@ -3,8 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { listSessions, Session } from "@/lib/api";
-import { Plus, Search, RefreshCw, Play, Filter } from "lucide-react";
-import { NeedsReviewBadge } from "@/components/NeedsReviewBadge";
+import { Plus, Search, RefreshCw } from "lucide-react";
 
 const STATUS_OPTIONS = ["", "created", "queued", "running", "completed", "failed"];
 const CONSENT_OPTIONS = ["", "pending", "granted", "revoked"];
@@ -36,8 +35,27 @@ export default function SessionsPage() {
   }, [page, search, statusFilter, consentFilter]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let active = true;
+    const params: Record<string, string | number> = { page, page_size: 20 };
+    if (search) params.search = search;
+    if (statusFilter) params.status = statusFilter;
+    if (consentFilter) params.consent_status = consentFilter;
+    void listSessions(params)
+      .then((data) => {
+        if (!active) return;
+        setSessions(data.items);
+        setTotal(data.total);
+      })
+      .catch((error) => {
+        if (active) console.error(error);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [page, search, statusFilter, consentFilter]);
 
   return (
     <div className="p-8 max-w-7xl mx-auto space-y-8">
@@ -200,7 +218,7 @@ function SessionRow({ session }: { session: Session }) {
       <td className="px-5 py-4">
         {config ? (
           <span className="text-xs font-mono text-gray-500">
-            {config.depth_mode} · {config.imu_source}
+            {(config.rig ?? "head_mounted").replaceAll("_", " ")} · {config.max_frames ? `${config.max_frames} frame sample` : "full source"}
           </span>
         ) : (
           <span className="text-xs font-mono text-gray-500">—</span>
@@ -243,14 +261,14 @@ function StatusPill({ status }: { status: string }) {
 
 function ConsentPill({ consent }: { consent: string }) {
   const borderColors: Record<string, string> = {
-    pending: "rgba(255,255,255,0.12)",
-    granted: "rgba(255,255,255,0.3)",
-    revoked: "rgba(255,255,255,0.06)",
+    pending: "#a8a29e",
+    granted: "#047857",
+    revoked: "#991b1b",
   };
   const textColors: Record<string, string> = {
-    pending: "#999999",
-    granted: "#ffffff",
-    revoked: "#555555",
+    pending: "#57534e",
+    granted: "#065f46",
+    revoked: "#991b1b",
   };
   return (
     <span
