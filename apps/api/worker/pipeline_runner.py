@@ -64,8 +64,12 @@ def _python_for(format_name: str | None = None) -> str:
     if format_name == "rlds" and os.getenv("ACTUATE_RLDS_PYTHON"):
         return os.environ["ACTUATE_RLDS_PYTHON"]
     configured = os.getenv("ACTUATE_CORE_PYTHON")
-    candidate = ACTUATE_CORE_ROOT / ".venv" / "bin" / "python"
-    return configured or (str(candidate) if candidate.is_file() else sys.executable)
+    candidates = (
+        ACTUATE_CORE_ROOT / ".venv" / "Scripts" / "python.exe",
+        ACTUATE_CORE_ROOT / ".venv" / "bin" / "python",
+    )
+    discovered = next((str(candidate) for candidate in candidates if candidate.is_file()), None)
+    return configured or discovered or sys.executable
 
 
 def _child_env() -> dict[str, str]:
@@ -211,7 +215,13 @@ def _canonical_video(canonical: dict, fallback: Path) -> Path:
     images = frames[0].get("images") if frames else None
     uri = next(iter(images.values())).get("uri") if images else None
     if isinstance(uri, str) and uri.startswith("file://"):
-        candidate = Path(unquote(urlparse(uri).path)).resolve()
+        parsed = urlparse(uri)
+        file_path = unquote(parsed.path)
+        if os.name == "nt" and len(file_path) >= 3 and file_path[0] == "/" and file_path[2] == ":":
+            file_path = file_path[1:]
+        elif parsed.netloc:
+            file_path = f"//{parsed.netloc}{file_path}"
+        candidate = Path(file_path).resolve()
     elif isinstance(uri, str) and "://" not in uri:
         candidate = Path(uri).expanduser().resolve()
     else:

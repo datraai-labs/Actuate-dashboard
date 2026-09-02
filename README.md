@@ -2,6 +2,28 @@
 
 A full-stack web application for uploading robotics demonstration sessions, tracking pipeline runs, and reviewing processed episode data.
 
+## Connected Windows launch
+
+Keep this repository beside `datraai-pipeline`. The dashboard runs in its own Python
+environment and executes Actuate Core in the pipeline's environment, so native perception
+dependencies cannot crash the API process.
+
+Run the one-time setup:
+
+```powershell
+.\setup-dashboard.cmd
+```
+
+Then launch the API, web app, and browser together:
+
+```powershell
+.\start-dashboard.cmd
+```
+
+Stop both local services with `.\stop-dashboard.cmd`. The launcher supplies
+`ACTUATE_CORE_ROOT`, `ACTUATE_CORE_PYTHON`, local storage, and an ephemeral development API
+key automatically. Uploaded footage is processed by the real Core SDK, not the old stub.
+
 ```
 actuate-app/
 ├── apps/
@@ -63,13 +85,9 @@ npm run dev   # starts web + api in parallel
 
 ## Development API Key
 
-During local development, **no key creation is needed**. The API accepts:
-
-```
-X-API-Key: dev_actuate_key_000
-```
-
-This is already configured in `apps/web/.env.local` as `NEXT_PUBLIC_DEV_API_KEY`.
+The connected Windows launcher generates a new local-only API key for each launch and
+passes it to both services. When starting the services manually, set `ENABLE_DEV_AUTH=true`,
+`DEV_API_KEY`, and the matching `NEXT_PUBLIC_API_KEY` explicitly.
 
 ---
 
@@ -80,45 +98,21 @@ Copy `.env.example` to `.env` in the project root, and `apps/api/.env` is pre-co
 | Variable | Default | Description |
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///./dev.db` | SQLite for dev, Postgres for prod |
-| `SYNC_WORKER` | `true` | Run pipeline jobs inline (no Redis needed) |
+| `ACTUATE_WORKER_MODE` | `thread` | Run locally; use `rq` only with Redis and a separate worker |
 | `STORAGE_ROOT` | `./local_storage` | Where uploaded/processed files are stored |
-| `ACTUATE_PATH` | _(unset)_ | Path to `run_pipeline.py` — enables Option B integration |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis for RQ (only needed if `SYNC_WORKER=false`) |
+| `ACTUATE_CORE_ROOT` | sibling checkout | Path to the `datraai-pipeline` repository |
+| `ACTUATE_CORE_PYTHON` | Core virtual environment | Interpreter containing Core's native dependencies |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis for RQ mode only |
 | `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated allowed origins |
 
 ---
 
 ## Pipeline Integration
 
-### Current: Stub Mode (default)
-
-When `ACTUATE_PATH` is not set, the worker runs a **built-in stub pipeline** that:
-- Simulates all 9 stages with realistic timings (accelerated 10×)
-- Generates realistic output JSON files (`quality_certificate.json`, `language_grounding.json`, `hand_pose.json`, etc.)
-- Populates the database with real episode data
-
-This lets the full UI flow work immediately before the Actuate pipeline is wired in.
-
-### Option B: Real Pipeline (subprocess)
-
-Set `ACTUATE_PATH` to the path of the Actuate pipeline's `run_pipeline.py`:
-
-```bash
-# In apps/api/.env
-ACTUATE_PATH=C:/path/to/actuate/run_pipeline.py
-```
-
-The worker shells out to `python run_pipeline.py --session {id} --video {path} --output {dir}` and parses stdout for stage completion markers.
-
-### Option A: Importable Python API (upgrade path)
-
-When the Actuate pipeline exposes an importable API:
-
-```python
-from actuate.pipeline import run_stage, PIPELINE_STEPS
-```
-
-Replace the subprocess call in `apps/api/worker/pipeline_runner.py`'s `_run_real_pipeline()` function. The DB write logic stays identical.
+The dashboard is an orchestration client for the real `actuate.process(...)` SDK. Each Core
+run executes in `ACTUATE_CORE_PYTHON` as an isolated child process. Stage events update the
+dashboard database while canonical artifacts remain owned by Core. Optional LeRobot and
+RLDS exports use separately configured interpreters and remain disabled until configured.
 
 ---
 
@@ -172,17 +166,14 @@ To mount the Actuate pipeline:
 volumes:
   - /path/to/actuate:/actuate
 environment:
-  ACTUATE_PATH: /actuate/run_pipeline.py
+  ACTUATE_CORE_ROOT: /actuate
+  ACTUATE_CORE_PYTHON: /actuate/.venv/bin/python
 ```
 
 ---
 
 ## Integration Report
 
-**Option chosen: B (subprocess) + stub mode first-pass.**
-
-**Rationale**: The Actuate pipeline repo was empty at scaffold time. Option B is wired in `pipeline_runner.py` behind the `ACTUATE_PATH` env var, but the default path runs the stub simulator so the entire UI flow is testable immediately. Option A (importable Python API) is the correct upgrade — it requires only replacing `_run_real_pipeline()` in the worker with direct function calls once `actuate.pipeline` is exposable.
-
-**What would make Option A easier**: Actuate's `run_pipeline.py` should expose its stage sequence as `run_stage(stage_name, session_dir, config)` returning a structured result dict, separate from the `if __name__ == "__main__"` CLI entry point. That's a ~30-line additive change, not a rewrite.
-
-**Honesty flag**: The consent gap identified in pipeline build reports is now fixed — `PATCH /sessions/:id/consent` is a real API endpoint wired to a real UI toggle in every session view. Nothing sets consent to `granted` automatically; it requires explicit user action, which is correct.
+The repositories stay separate and communicate through Core's public Python SDK. The API
+does not import GPU frameworks itself: processing, preview rendering, and each exporter run
+in child interpreters. Consent remains explicit and append-only before a run can start.
